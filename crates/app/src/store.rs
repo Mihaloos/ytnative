@@ -428,6 +428,8 @@ pub struct Store {
     /// The current account's picture (URL).
     pub account_avatar: Option<String>,
     pub signed_in: bool,
+    /// Watching as a guest: accounts are kept but none is in use (#79).
+    pub guest: bool,
     /// The account in use is a YouTube Kids profile: what it cannot have (Library, the topic
     /// sections, subscribing, playlists, ...) is left out.
     pub kids: bool,

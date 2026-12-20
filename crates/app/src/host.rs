@@ -249,6 +249,8 @@ pub enum UserAction {
     /// One of a card's own YouTube menu items (Not interested, Remove from history, ...).
     Menu(yt_core::actions::MenuAction),
     SwitchAccount(String),
+    /// Watch as a guest: no account, every account kept (#79).
+    UseAsGuest,
     RemoveAccount(String),
     /// Make a playlist on this TV from a YouTube playlist (browse id "VL..."), all its videos.
     CopyToTv { browse_id: String, title: String },
@@ -834,6 +836,7 @@ impl AppRig {
             .map(|a| crate::store::AccountRow { id: a.id.clone(), name: a.name.clone(), current: current.as_ref().is_some_and(|c| c.id == a.id), kids: a.is_kids(), avatar: a.avatar.clone() })
             .collect();
         self.store.signed_in = current.is_some();
+        self.store.guest = current.is_none() && !list.is_empty();
         self.store.kids = current.as_ref().is_some_and(|c| c.is_kids());
         self.store.account_avatar = current.as_ref().and_then(|c| c.avatar.clone());
         self.store.account = current.map(|c| c.name);
@@ -2948,6 +2951,12 @@ fn run_action(session: &Mutex<Option<yt_core::session::Session>>, a: &UserAction
                 Err(e) => (format!("Couldn't switch: {e}"), false),
             }
         }
+        UserAction::UseAsGuest => {
+            return match yt_core::accounts::use_as_guest() {
+                Ok(()) => ("Watching as a guest".into(), true),
+                Err(e) => (format!("Couldn't switch: {e}"), false),
+            }
+        }
         UserAction::RemoveAccount(id) => {
             return match yt_core::accounts::remove(id) {
                 Ok(_) => ("Account removed".into(), true),
@@ -3531,7 +3540,7 @@ impl Rig<YtHost> for AppRig {
                 // Optimistic local state, so the UI reflects the action before YouTube's reads catch up.
                 match &action {
                     // Playlists pinned before pins were kept per account belong to the one left (#71).
-                    UserAction::SwitchAccount(_) => {
+                    UserAction::SwitchAccount(_) | UserAction::UseAsGuest => {
                         let account = self.store.account_id();
                         self.store.settings.bind_pins(&account);
                         self.save_settings();

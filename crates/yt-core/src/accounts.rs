@@ -70,6 +70,10 @@ pub struct Store {
     /// bring them back until the next sign-in.
     #[serde(default, alias = "removed_kids", skip_serializing_if = "Vec::is_empty")]
     pub removed: Vec<String>,
+    /// Watching as a guest (#79): no account is current, and the accounts stay. Switching to one,
+    /// or a sign-in, ends it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guest: bool,
 }
 
 /// One entry of `account/accounts_list`.
@@ -177,6 +181,9 @@ impl Store {
     /// The current account; without a valid `current`, the first one that has no password (a
     /// locked account is only ever made current by switching to it, which asks for it).
     pub fn current(&self) -> Option<&Account> {
+        if self.guest {
+            return None;
+        }
         self.current.as_deref().and_then(|id| self.get(id)).or_else(|| self.accounts.iter().find(|a| a.unlocked()))
     }
 
@@ -191,6 +198,7 @@ impl Store {
             self.accounts.push(a.clone());
         }
         self.current = Some(a.id);
+        self.guest = false;
     }
 
     /// Writes a refreshed token to every identity that shares its refresh token.
@@ -208,7 +216,13 @@ impl Store {
             bail!("no account {id}");
         }
         self.current = Some(id.into());
+        self.guest = false;
         Ok(())
+    }
+
+    /// Watches as a guest: signed out for now, with every account kept to switch back to.
+    pub fn use_as_guest(&mut self) {
+        self.guest = true;
     }
 
     /// Removes an account (locally: the token is not revoked). If it was the current one, the first
@@ -263,6 +277,20 @@ pub fn switch(id: &str) -> Result<()> {
     let mut s = Store::load()?;
     s.switch(id)?;
     s.save()
+}
+
+/// Watches as a guest (#79): see [`Store::use_as_guest`].
+pub fn use_as_guest() -> Result<()> {
+    let _g = lock();
+    let mut s = Store::load()?;
+    s.use_as_guest();
+    s.save()
+}
+
+/// Watching as a guest while accounts are kept.
+pub fn is_guest() -> bool {
+    let _g = lock();
+    Store::load().is_ok_and(|s| s.guest)
 }
 
 pub fn remove(id: &str) -> Result<bool> {
@@ -525,10 +553,11 @@ pub fn fill_profile(http: &reqwest::blocking::Client, cfg: &TvConfig, id: &str) 
     if new.id != a.id {
         s.remove(&a.id);
     }
-    let prev_current = s.current.clone();
+    let (prev_current, guest) = (s.current.clone(), s.guest);
     s.upsert(new.clone());
     if !was_current {
         s.current = prev_current;
+        s.guest = guest;
     }
     s.save()?;
     Ok(new)
@@ -910,6 +939,27 @@ mod tests {
         s.current = Some("l1".into());
         assert!(s.remove("l1"));
         assert_eq!(s.current().unwrap().id, "empty");
+    }
+
+    #[test]
+    fn a_guest_keeps_the_accounts_until_one_is_picked() {
+        let mut s = Store::default();
+        s.upsert(acct("a", "r1"));
+        s.upsert(acct("b", "r2"));
+        s.use_as_guest();
+        assert!(s.current().is_none(), "a guest uses no account");
+        assert_eq!(s.accounts.len(), 2);
+        // Kept through a save; an old file without the field is no guest.
+        let back: Store = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert!(back.guest && back.current().is_none());
+        // Removing another account leaves the guest a guest.
+        assert!(s.remove("a"));
+        assert!(s.current().is_none());
+        s.switch("b").unwrap();
+        assert_eq!(s.current().unwrap().id, "b");
+        s.use_as_guest();
+        s.upsert(acct("c", "r3"));
+        assert_eq!(s.current().unwrap().id, "c", "a sign-in ends it");
     }
 
     #[test]

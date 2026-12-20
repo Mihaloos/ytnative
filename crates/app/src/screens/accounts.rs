@@ -14,6 +14,8 @@ const BASE: u32 = 0x6000_0000;
 #[derive(Clone)]
 enum RowAct {
     Switch(String),
+    /// Watch as a guest (#79): no account, all of them kept.
+    Guest,
     Add,
     Remove(String, String),
 }
@@ -32,6 +34,12 @@ fn rows_of(cx: &Cx<'_, YtHost>, manage: bool) -> Vec<(Row, RowAct)> {
             (row, RowAct::Switch(a.id.clone()))
         })
         .collect();
+    // With accounts to come back to, a guest's row after them.
+    if !v.is_empty() {
+        let guest = cx.views.store.guest;
+        let row = Row::new("Guest").value(crate::i18n::tr(if guest { "current" } else { "switch" })).active(guest).icon(crate::ui::icon::Kind::User);
+        v.push((row, RowAct::Guest));
+    }
     if manage {
         v.push((Row::new("+  Add an account"), RowAct::Add));
         for a in &cx.views.store.accounts {
@@ -103,6 +111,14 @@ impl Machine<YtHost> for AccountsScreen {
                                     fx.push(Fx::Nav(NavOp::Push(YtArg::Pin(crate::host::PinPurpose::SwitchAccount(id, hash)))))
                                 }
                                 _ => fx.push(Fx::App(YtFx::Act(UserAction::SwitchAccount(id)))),
+                            }
+                        }
+                        RowAct::Guest => {
+                            if !self.manage {
+                                fx.push(Fx::Nav(NavOp::Pop));
+                            }
+                            if !cx.views.store.guest {
+                                fx.push(Fx::App(YtFx::Act(UserAction::UseAsGuest)));
                             }
                         }
                         RowAct::Add => {
@@ -209,9 +225,9 @@ pub fn ask_who_now(cx: &Cx<'_, YtHost>) -> bool {
 }
 
 pub fn ask_who(st: &crate::store::Store) -> bool {
+    // Somebody to pick besides the one in use (a guest's accounts, or a second account).
     st.settings.ask_who_at_start
-        && st.signed_in
-        && st.accounts.len() >= 2
+        && st.accounts.len() >= if st.signed_in { 2 } else { 1 }
         && !WHO_ASKED.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -219,7 +235,8 @@ const WHO_G: GroupId = GroupId(2);
 const WHO_BASE: u32 = 0x6100_0000;
 
 /// "Who's watching?": the accounts as big round pictures side by side, as YouTube's TV app asks
-/// at start. OK picks one (its password first, if it has one); BACK keeps the current one.
+/// at start, and "Guest" after them. OK picks one (its password first, if it has one); BACK keeps
+/// the current one.
 pub struct WhoScreen {
     entry: EntryId,
 }
@@ -254,6 +271,13 @@ impl Machine<YtHost> for WhoScreen {
         }
         let accounts = &cx.views.store.accounts;
         match ev {
+            ScreenEvent::Activate(e) if self.index(*e, accounts.len() + 1) == Some(accounts.len()) => {
+                fx.push(Fx::Nav(NavOp::Pop));
+                if !cx.views.store.guest {
+                    fx.push(Fx::App(YtFx::Act(UserAction::UseAsGuest)));
+                }
+                Handled::Yes
+            }
             ScreenEvent::Activate(e) => {
                 if let Some(a) = self.index(*e, accounts.len()).map(|i| &accounts[i]) {
                     fx.push(Fx::Nav(NavOp::Pop));
@@ -288,7 +312,7 @@ impl Focusable<YtHost> for WhoScreen {
             reachable: AxisMask::BOTH,
             edge: [EdgeRule::Geometric; 4],
             extent: Rect::new(96.0, 380.0, 1728.0, 330.0),
-            len: cx.views.store.accounts.len(),
+            len: tiles(cx),
             elem: ElemKind::Control,
         });
     }
@@ -296,7 +320,7 @@ impl Focusable<YtHost> for WhoScreen {
         Some(WHO_G)
     }
     fn neighbour(&self, key: FocusKey<u32>, dir: Dir, cx: &Cx<'_, YtHost>) -> Step<u32> {
-        let len = cx.views.store.accounts.len();
+        let len = tiles(cx);
         let Some(i) = self.index(key.elem, len) else { return Step::Edge };
         match dir {
             Dir::Left if i > 0 => Step::Move(self.key(i - 1)),
@@ -305,22 +329,32 @@ impl Focusable<YtHost> for WhoScreen {
         }
     }
     fn place(&self, key: &u32, cx: &Cx<'_, YtHost>, _at: At) -> Option<Placed> {
-        let len = cx.views.store.accounts.len();
+        let len = tiles(cx);
         let i = self.index(*key, len)?;
         let r = Self::tile(i, len);
         Some(Placed { rect: r, rest_rect: r, clip: Rect::new(0.0, 0.0, 1920.0, 1080.0), index: Some(i as u32) })
     }
     fn reconcile(&self, want: FocusKey<u32>, cx: &Cx<'_, YtHost>) -> FocusKey<u32> {
-        let accounts = &cx.views.store.accounts;
-        if self.index(want.elem, accounts.len()).is_some() {
+        if self.index(want.elem, tiles(cx)).is_some() {
             want
         } else {
-            self.key(accounts.iter().position(|a| a.current).unwrap_or(0))
+            self.key(in_use(cx))
         }
     }
     fn seat(&self, _g: GroupId, _from: Placed, cx: &Cx<'_, YtHost>) -> FocusKey<u32> {
-        self.key(cx.views.store.accounts.iter().position(|a| a.current).unwrap_or(0))
+        self.key(in_use(cx))
     }
+}
+
+/// The tiles of "Who's watching?": the accounts, then "Guest".
+fn tiles(cx: &Cx<'_, YtHost>) -> usize {
+    cx.views.store.accounts.len() + 1
+}
+
+/// The tile of whoever watches now: the current account, or "Guest".
+fn in_use(cx: &Cx<'_, YtHost>) -> usize {
+    let accounts = &cx.views.store.accounts;
+    accounts.iter().position(|a| a.current).unwrap_or(if cx.views.store.guest { accounts.len() } else { 0 })
 }
 
 impl Screen<YtHost> for WhoScreen {
@@ -340,8 +374,26 @@ impl Screen<YtHost> for WhoScreen {
         let m = f.measure;
         ui::text(p, "Who's watching?", 960.0, 200.0, 56, ui::WHITE, ui::ALIGN_CENTER, true);
         let accounts = &cx.views.store.accounts;
-        let len = accounts.len();
+        let len = tiles(cx);
         let focus = cx.focus.current.filter(|k| k.entry == self.entry).and_then(|k| self.index(k.elem, len));
+        {
+            // "Guest" after the accounts: a person on a grey disc.
+            let i = accounts.len();
+            let r = Self::tile(i, len);
+            let hot = focus == Some(i);
+            let d = (r.w - 40.0).min(180.0);
+            let c = Rect::new(r.x + (r.w - d) / 2.0, r.y + 20.0, d, d);
+            if hot {
+                ui::fill(p, Rect::new(c.x - 10.0, c.y - 10.0, d + 20.0, d + 20.0), d / 2.0 + 10.0, ui::WHITE);
+                let (r0, g0, b0) = ui::bg_rgb();
+                ui::fill(p, Rect::new(c.x - 4.0, c.y - 4.0, d + 8.0, d + 8.0), d / 2.0 + 4.0, [r0, g0, b0, 1.0]);
+            }
+            ui::fill(p, c, d / 2.0, if hot { [0.45, 0.45, 0.45, 1.0] } else { [0.3, 0.3, 0.3, 1.0] });
+            let s = d * 0.5;
+            ui::icon::draw(p, ui::icon::Kind::User, Rect::new(c.x + (d - s) / 2.0, c.y + (d - s) / 2.0, s, s), ui::WHITE, false);
+            ui::text(p, "Guest", r.x + r.w / 2.0, c.y + d + 28.0, 30, if hot { ui::WHITE } else { ui::DIM }, ui::ALIGN_CENTER, hot);
+            ui::stop(f, self.key(i), r, Rect::new(0.0, 0.0, 1920.0, 1080.0));
+        }
         for (i, a) in accounts.iter().enumerate() {
             let r = Self::tile(i, len);
             let hot = focus == Some(i);

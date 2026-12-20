@@ -378,6 +378,8 @@ impl BrowseScreen {
                     // More than one user: a click picks one; a held OK manages them.
                     (true, n) if n > 1 => YtArg::AccountsSwitch,
                     (true, _) => YtArg::Accounts,
+                    // A guest with accounts kept: back to one of them (#79).
+                    (false, n) if n > 0 => YtArg::AccountsSwitch,
                     (false, _) => YtArg::SignIn,
                 })))
             }
@@ -558,7 +560,8 @@ impl Machine<YtHost> for BrowseScreen {
         }
         match ev {
             ScreenEvent::Mount => {
-                if !cx.views.store.signed_in && cx.views.store.settings.ask_sign_in {
+                // Not over a guest (#79): accounts are there to switch to.
+                if !cx.views.store.signed_in && cx.views.store.accounts.is_empty() && cx.views.store.settings.ask_sign_in {
                     fx.push(Fx::Nav(NavOp::Push(YtArg::SignInPrompt)));
                 } else if super::accounts::ask_who_now(cx) {
                     fx.push(Fx::Nav(NavOp::Push(YtArg::WhoIsWatching)));
@@ -657,7 +660,7 @@ impl Machine<YtHost> for BrowseScreen {
                     Some(NavItem::Pinned(_, id, _)) => fx.push(Fx::Nav(NavOp::Present(YtArg::PinnedMenu(id)))),
                     // Held OK on the account: the menu that adds and removes users.
                     Some(NavItem::Account) => {
-                        let arg = if cx.views.store.signed_in { YtArg::Accounts } else { YtArg::SignIn };
+                        let arg = if cx.views.store.signed_in || cx.views.store.guest { YtArg::Accounts } else { YtArg::SignIn };
                         fx.push(Fx::Nav(NavOp::Push(arg)));
                     }
                     _ => return Handled::No,
@@ -952,6 +955,7 @@ impl Screen<YtHost> for BrowseScreen {
                     NavItem::Account => match (&cx.views.store.account, cx.views.store.signed_in) {
                         (Some(a), true) if !a.trim().is_empty() => Row::new(a.clone()).raw(),
                         (_, true) => Row::new("Account"),
+                        _ if cx.views.store.guest => Row::new("Guest"),
                         _ => Row::new("Sign in"),
                     }
                     .icon(K::User)
