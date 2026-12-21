@@ -516,10 +516,6 @@ struct QueueWindow {
 const REPLACE: [i32; 4] = [i32::MIN; 4];
 /// How long after a return to the front the mini player's picture is placed a second time.
 const REPLACE_AFTER_MS: u32 = 700;
-/// How long no screen saver may show before a video it took the decoder from comes back: the TV
-/// ends a video saver as its Dolby Vision clip starts and Glasshouse starts it again about
-/// 0.2 s later (webOS 10.3); the video coming back between the two would take the decoder again.
-const SAVER_GONE_MS: u32 = 1500;
 /// How often a restarted video that should come back paused is asked again while it plays.
 const RESTART_PAUSE_AGAIN_MS: u32 = 300;
 
@@ -628,7 +624,7 @@ pub struct AppRig {
     /// decoder go for the saver showing now (`AppRig::screen_saver`).
     saver_starts: u32,
     saver_released: bool,
-    /// Since when no saver shows after one took the decoder ([`SAVER_GONE_MS`]).
+    /// Since when no saver shows after one took the decoder ([`crate::saver::GONE_MS`]).
     saver_gone_at: Option<u32>,
     /// The playing video was paused because the app went behind another one, not by the viewer
     /// (`pause_for_background` sets it; a return to the front, the viewer's own pause or the
@@ -2464,9 +2460,9 @@ impl AppRig {
     /// showed its clock on black. The video is unloaded where it is and comes back as after the
     /// TV took the decoder (`decoder_restart`, paused again) once the saver is gone (a key over the
     /// saver only closes it).
-    /// True when the saver is gone ([`SAVER_GONE_MS`] without one): the frame loop starts the
+    /// True when the saver is gone ([`crate::saver::GONE_MS`] without one): the frame loop starts the
     /// video again now.
-    pub fn screen_saver(&mut self, starts: u32, showing: bool) -> bool {
+    pub fn screen_saver(&mut self, now: u32, starts: u32, showing: bool) -> bool {
         if starts != self.saver_starts && showing {
             self.saver_starts = starts;
             let v = self.player_view.video_id.clone();
@@ -2493,8 +2489,8 @@ impl AppRig {
             self.saver_gone_at = None;
             return false;
         }
-        let since = *self.saver_gone_at.get_or_insert(self.now_ms);
-        if self.now_ms.wrapping_sub(since) < SAVER_GONE_MS {
+        let since = *self.saver_gone_at.get_or_insert(now);
+        if now.wrapping_sub(since) < crate::saver::GONE_MS {
             return false;
         }
         (self.saver_released, self.saver_gone_at) = (false, None);

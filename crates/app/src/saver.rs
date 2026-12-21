@@ -13,6 +13,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 #[cfg_attr(windows, allow(dead_code))]
 const SAVER_APP: &str = "com.webos.app.screensaver";
 
+/// How long no screen saver may show before a video it took the decoder from comes back: the TV
+/// ends a video saver as its Dolby Vision clip starts and Glasshouse starts it again about
+/// 0.2 s later (webOS 10.3); the video coming back between the two would take the decoder again.
+pub const GONE_MS: u32 = 1500;
+
 static POWER: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// Goes up each time a saver starts (either sign turning on): the app acts on a start, not on
@@ -37,6 +42,14 @@ fn set(flag: &AtomicBool, now: bool) {
         }
         crate::log(&format!("screen saver: {}", if showing() { "showing" } else { "gone" }));
         plx_machine::present::wake_from_worker();
+        // Gone: nothing draws a frame over a paused video, so the app is woken again once it has
+        // been gone long enough for the video to come back (`AppRig::screen_saver`).
+        if !showing() {
+            let _ = plx_base::task::spawn("saver-gone", || {
+                std::thread::sleep(std::time::Duration::from_millis(GONE_MS as u64 + 100));
+                plx_machine::present::wake_from_worker();
+            });
+        }
     }
 }
 
