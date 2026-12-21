@@ -21,6 +21,7 @@ mod jail;
 mod live_chat;
 #[cfg(not(windows))]
 mod relaunch;
+mod saver;
 #[cfg(not(windows))]
 mod voice;
 mod lounge;
@@ -295,6 +296,8 @@ fn main() {
         #[cfg(not(windows))]
         net::start();
         #[cfg(not(windows))]
+        saver::start();
+        #[cfg(not(windows))]
         voice::repair();
         #[cfg(not(windows))]
         plx_platform::webos::probe_info();
@@ -526,8 +529,10 @@ fn main() {
                             }
                             continue;
                         }
-                        // BACK and EXIT leave the player instead: they start nothing again.
-                        if state & 0xff != 0 && !matches!(wcode, 461 | 482 | 505) {
+                        // BACK and EXIT leave the player instead: they start nothing again. Nor
+                        // does a key over a screen saver: it closes the saver, whose video would
+                        // lose the decoder again (the video comes back once the saver is gone).
+                        if state & 0xff != 0 && !matches!(wcode, 461 | 482 | 505) && !saver::showing() {
                             viewer_back = true;
                         }
                         // An arrow key puts the pointer away (D-pad mode).
@@ -690,8 +695,13 @@ fn main() {
             // The TV took the decoder back: the video starts again where it was once the app is in
             // front and the viewer is back (a key, or a return from another app). Started while
             // another app or the screensaver still holds the decoder, it would only be taken again.
-            if rig.decoder_restart.as_ref().is_some_and(|(v, _)| gone(v, &rig)) {
+            // (A video the screen saver took was stopped for it, not left.)
+            if rig.decoder_restart.as_ref().is_some_and(|(v, _)| gone(v, &rig) && !rig.saver_holds(v)) {
                 rig.decoder_restart = None;
+            }
+            // A screen saver over a paused video took its decoder; gone again: the video is back.
+            if rig.screen_saver(saver::starts(), saver::showing()) {
+                viewer_back = true;
             }
             // (Under the video's info page it waits until the player is back on top.)
             let on_top = d.pages().last().is_some_and(|(_, n)| *n == "player") || rig.mini.on;
@@ -703,7 +713,7 @@ fn main() {
                     let on_player = d.pages().last().is_some_and(|(_, n)| *n == "player");
                     if on_player && rig.player_view.video_id == video_id {
                         log(&format!("decoder taken back: restarting {video_id}"));
-                        d.request(MachineId::Nav, NavOp::Replace(YtArg::Player { video_id, playlist }));
+                        rig.restart_in_page(video_id, playlist);
                     } else if rig.mini.on && rig.player_view.video_id == video_id {
                         log(&format!("decoder taken back: restarting {video_id} in the mini player"));
                         rig.mini_restart(video_id, playlist);

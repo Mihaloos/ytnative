@@ -516,6 +516,12 @@ struct QueueWindow {
 const REPLACE: [i32; 4] = [i32::MIN; 4];
 /// How long after a return to the front the mini player's picture is placed a second time.
 const REPLACE_AFTER_MS: u32 = 700;
+/// How long no screen saver may show before a video it took the decoder from comes back: the TV
+/// ends a video saver as its Dolby Vision clip starts and Glasshouse starts it again about
+/// 0.2 s later (webOS 10.3); the video coming back between the two would take the decoder again.
+const SAVER_GONE_MS: u32 = 1500;
+/// How often a restarted video that should come back paused is asked again while it plays.
+const RESTART_PAUSE_AGAIN_MS: u32 = 300;
 
 pub struct AppRig {
     /// Video window: where it is going, where it is (animated), what was last applied.
@@ -616,6 +622,14 @@ pub struct AppRig {
     /// A video restarted after the TV took the decoder back while it was paused: paused again
     /// as soon as it plays, so the viewer finds it as they left it.
     restart_paused: Option<String>,
+    /// When that video was last asked to pause (asked again while it plays on).
+    restart_pause_at: Option<u32>,
+    /// The screen saver starts seen (`crate::saver::starts`), and whether this app let the
+    /// decoder go for the saver showing now (`AppRig::screen_saver`).
+    saver_starts: u32,
+    saver_released: bool,
+    /// Since when no saver shows after one took the decoder ([`SAVER_GONE_MS`]).
+    saver_gone_at: Option<u32>,
     /// The playing video was paused because the app went behind another one, not by the viewer
     /// (`pause_for_background` sets it; a return to the front, the viewer's own pause or the
     /// window closing clear it).
@@ -764,6 +778,10 @@ impl AppRig {
             system_restart: None,
             decoder_restart: None,
             restart_paused: None,
+            restart_pause_at: None,
+            saver_starts: 0,
+            saver_released: false,
+            saver_gone_at: None,
             away_paused: false,
             replace_at: None,
             place_on_play: false,
@@ -1647,18 +1665,33 @@ impl AppRig {
                 self.played = None;
                 // (Under the mini player a pause that was only the app's own does not count.)
                 self.restart_paused = crate::mini::restarts_paused(paused, self.mini.on, self.away_paused).then(|| v.clone());
+                self.restart_pause_at = None;
                 self.decoder_restart = Some((v, self.current_playlist.clone()));
             }
         }
-        // The restart of a video that was paused: paused again once it plays.
+        // The restart of a video that was paused: paused again as it loads. Paused only once it
+        // played, it was heard for a moment (2026-12-21, after a screen saver). Engine B then
+        // never starts it; the system player may not take a pause before it plays, so the pause
+        // is asked again while it does.
         if let Some(v) = self.restart_paused.clone() {
             if self.player_view.video_id != v && !self.player_view.video_id.is_empty() {
-                self.restart_paused = None; // another video meanwhile
-            } else if self.player_view.phase == Phase::Playing && self.decoder_restart.is_none() {
-                self.restart_paused = None;
-                crate::log(&format!("decoder taken back: {v} back, paused as it was"));
-                self.viewer_asked(true);
-                self.player.pause();
+                (self.restart_paused, self.restart_pause_at) = (None, None); // another video meanwhile
+            } else if self.decoder_restart.is_none() {
+                match self.player_view.phase {
+                    Phase::Paused if self.restart_pause_at.is_some() => {
+                        (self.restart_paused, self.restart_pause_at) = (None, None);
+                        crate::log(&format!("decoder taken back: {v} back, paused as it was"));
+                    }
+                    Phase::Loading | Phase::Playing if self.restart_pause_at.is_none_or(|t| self.now_ms.wrapping_sub(t) >= RESTART_PAUSE_AGAIN_MS) => {
+                        if self.restart_pause_at.is_none() {
+                            self.viewer_asked(true);
+                        }
+                        self.restart_pause_at = Some(self.now_ms);
+                        self.player.pause();
+                    }
+                    Phase::Ended | Phase::Failed(_) => (self.restart_paused, self.restart_pause_at) = (None, None),
+                    _ => {}
+                }
             }
         }
         // A playback error part way into a video (the TV's player gave up: "Playing error"):
@@ -2426,6 +2459,55 @@ impl AppRig {
         }
     }
 
+    /// `video_id` was stopped for a screen saver and waits for it to go ([`Self::screen_saver`]):
+    /// its idle player is not a video the viewer left.
+    pub fn saver_holds(&self, video_id: &str) -> bool {
+        self.saver_released && self.player_view.video_id == video_id
+    }
+
+    /// The TV's screen saver (`crate::saver`), each frame. A saver that starts over a paused
+    /// video gets the decoder: a paused pipeline keeps it, and a saver playing video (Glasshouse's)
+    /// showed its clock on black. The video is unloaded where it is and comes back as after the
+    /// TV took the decoder (`decoder_restart`, paused again) once the saver is gone (a key over the
+    /// saver only closes it).
+    /// True when the saver is gone ([`SAVER_GONE_MS`] without one): the frame loop starts the
+    /// video again now.
+    pub fn screen_saver(&mut self, starts: u32, showing: bool) -> bool {
+        if starts != self.saver_starts && showing {
+            self.saver_starts = starts;
+            let v = self.player_view.video_id.clone();
+            if self.player_view.phase == Phase::Paused && !v.is_empty() && self.decoder_restart.is_none() {
+                crate::log(&format!("screen saver: {v} lets the decoder go at {} ms, paused", self.player_view.position_ms));
+                self.save_position();
+                self.pending_start = Some((v.clone(), self.player_view.position_ms));
+                self.played = None;
+                (self.restart_paused, self.restart_pause_at) = (Some(v.clone()), None);
+                self.decoder_restart = Some((v, self.current_playlist.clone()));
+                self.player.stop();
+                self.saver_released = true;
+            }
+        }
+        if !self.saver_released {
+            return false;
+        }
+        // Started again by a key meanwhile: nothing left to do.
+        if self.decoder_restart.is_none() {
+            (self.saver_released, self.saver_gone_at) = (false, None);
+            return false;
+        }
+        if showing {
+            self.saver_gone_at = None;
+            return false;
+        }
+        let since = *self.saver_gone_at.get_or_insert(self.now_ms);
+        if self.now_ms.wrapping_sub(since) < SAVER_GONE_MS {
+            return false;
+        }
+        (self.saver_released, self.saver_gone_at) = (false, None);
+        crate::log("screen saver: gone; the video comes back");
+        true
+    }
+
     /// The viewer asked for a pause (`pause`) or for the video to play, by a key, a click or a
     /// phone: a pause is theirs from here on, not the app's for the background, and whatever
     /// the app still meant to play on by itself is left to them.
@@ -2452,7 +2534,7 @@ impl AppRig {
         let waiting = self.decoder_restart.as_ref().map(|(v, _)| v.clone()).filter(|v| crate::mini::phone_tells_restart(self.mini.on, *v == view.video_id, matches!(view.phase, Phase::Failed(_))));
         if let Some(v) = waiting {
             let paused = crate::mini::restart_paused_after(want_play, self.mini.on, self.restart_paused.is_some());
-            self.restart_paused = paused.then_some(v);
+            (self.restart_paused, self.restart_pause_at) = (paused.then_some(v), None);
             self.viewer_asked(!want_play);
             self.viewer_pause_ms = None; // nothing plays that a pause could be on its way to
             return;
@@ -2485,7 +2567,7 @@ impl AppRig {
         let resume = crate::mini::resumes_on_return(true, away_paused, paused);
         // The restart of a video whose decoder was taken while the app had it paused plays too.
         if away_paused {
-            self.restart_paused = None;
+            (self.restart_paused, self.restart_pause_at) = (None, None);
         }
         // Its pause for the background not reported yet: it plays on once it is.
         let late = crate::mini::resumes_late(true, away_paused, self.player_view.phase == Phase::Playing);
@@ -2527,6 +2609,14 @@ impl AppRig {
 
     /// The video in the mini player starts again (another engine, after an error or the decoder
     /// taken back; `pending_start` says where) and stays in the window.
+    /// The video of the player page starts again in that page (after the TV took its decoder):
+    /// its title, info and controls stay up. A new player page in its place blanked them and
+    /// loaded them all again before the picture was back.
+    pub fn restart_in_page(&mut self, video_id: String, playlist: Option<String>) {
+        let from = self.queue_from.unwrap_or(MachineId::Nav);
+        self.start_video(from, video_id, playlist);
+    }
+
     pub fn mini_restart(&mut self, video_id: String, playlist: Option<String>) {
         self.stop_video();
         self.mini.ended_handled = false;
