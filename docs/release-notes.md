@@ -11,3 +11,5 @@
 - Fixed: an account removed or signed out just as the account list was refreshing could come back
 - Fixed: the problem report also hides the phone connection's secret, which a failed connection could write to the log
 - Fixed: smaller things: "newest first" search results with "watching" in the channel's name, a renamed channel group's title, switches drawn on the wrong rows of the Interface settings, card menu options in the settings search, and the update check, which is tried again at the next start if the network wasn't up
+- Fixed: with a video paused, a screen saver that plays video (such as Glasshouse's) shows its video instead of a black screen; ytnative lets go of the video while it shows, and the video comes back paused where it was once the saver closes
+- Fixed: a video that comes back paused (after a screen saver, or after another app took the TV's video player) no longer plays for a moment, with sound, before it pauses
