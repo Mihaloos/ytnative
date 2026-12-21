@@ -1,0 +1,1 @@
+- Fixed: with "Original video titles" on, the "Continue watching" row keeps the original titles (it showed YouTube's translation again after the history loaded and after each video), and the titles change in small groups as they arrive instead of all at once several seconds later
