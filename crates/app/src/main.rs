@@ -692,16 +692,16 @@ fn main() {
                     rig.mini_restart(video_id, playlist);
                 }
             }
-            // A screen saver over a paused video took its decoder; gone again: the video is back.
-            if rig.screen_saver(saver::starts(), saver::showing()) {
-                viewer_back = true;
-            }
             // The TV took the decoder back: the video starts again where it was once the app is in
             // front and the viewer is back (a key, or a return from another app). Started while
             // another app or the screensaver still holds the decoder, it would only be taken again.
             // (A video the screen saver took was stopped for it, not left.)
             if rig.decoder_restart.as_ref().is_some_and(|(v, _)| gone(v, &rig) && !rig.saver_holds(v)) {
                 rig.decoder_restart = None;
+            }
+            // A screen saver over a paused video took its decoder; gone again: the video is back.
+            if rig.screen_saver(saver::starts(), saver::showing()) {
+                viewer_back = true;
             }
             // (Under the video's info page it waits until the player is back on top.)
             let on_top = d.pages().last().is_some_and(|(_, n)| *n == "player") || rig.mini.on;
