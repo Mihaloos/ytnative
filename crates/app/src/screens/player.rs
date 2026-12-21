@@ -1045,6 +1045,10 @@ impl Machine<YtHost> for PlayerScreen {
                         return Handled::Yes;
                     }
                 }
+                // Held OK is one press: its repeats would pause and play over and over.
+                if *key == Key::Ok && *edge == Edge::Repeat {
+                    return Handled::Yes;
+                }
                 if *edge == Edge::Up {
                     if *key == Key::Back && std::mem::take(&mut self.back_swallow_up) {
                         return Handled::Yes;

@@ -222,11 +222,17 @@ pub fn age_secs(lines: &[String]) -> Option<u64> {
     age_secs_in(crate::lang_data::current(), lines)
 }
 
+/// Whether a part of a line has a number in it, as a live stream's viewers do ("198 watching"): a
+/// channel's name with such a word ("Bird Watching HQ") is not a live stream.
+fn counts(part: &str) -> bool {
+    part.chars().any(char::is_numeric)
+}
+
 /// [`age_secs`] for lines in `lang`'s wording: the generated tables first, then the hand-made
 /// words of the first interface languages.
 pub fn age_secs_in(lang: &crate::lang_data::Lang, lines: &[String]) -> Option<u64> {
     for line in lines {
-        if lang.is_watching(line) {
+        if line.split('\u{2022}').any(|part| counts(part) && lang.is_watching(part)) {
             return Some(0);
         }
         if let Some(s) = line.split('\u{2022}').find_map(|part| lang.age(part)) {
@@ -235,7 +241,7 @@ pub fn age_secs_in(lang: &crate::lang_data::Lang, lines: &[String]) -> Option<u6
     }
     for line in lines {
         let low = line.to_lowercase();
-        if WATCHING.iter().any(|w| low.contains(w)) {
+        if low.split('\u{2022}').any(|part| counts(part) && WATCHING.iter().any(|w| part.contains(w))) {
             return Some(0);
         }
         for part in low.split('\u{2022}') {
@@ -357,6 +363,7 @@ mod tests {
         assert_eq!(age_secs(&l("1 view \u{2022} 4 minutes ago")), Some(240));
         assert_eq!(age_secs(&l("3.5M views \u{2022} Streamed 1 hour ago")), Some(3600));
         assert_eq!(age_secs(&l("198 watching")), Some(0));
+        assert_eq!(age_secs(&l("Bird Watching HQ \u{2022} 3.9K \u{2022} 1 year ago")), Some(365 * 86_400));
         assert_eq!(age_secs(&l("@NASA \u{2022} 15.1M subscribers")), None);
         assert_eq!(age_secs(&l("Drama \u{2022} 2018")), None);
     }

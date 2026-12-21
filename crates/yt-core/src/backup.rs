@@ -31,6 +31,7 @@ pub const FILES: &[&str] = &[
     crate::memory::FILE_NAME,
     crate::bell_channels::FILE_NAME,
     crate::local_subs::FILE_NAME,
+    crate::watched::FILE_NAME,
 ];
 /// Holds the sign-in tokens; only with explicit opt-in.
 pub const ACCOUNTS_FILE: &str = "accounts.json";
@@ -144,6 +145,7 @@ pub fn validate(b: &Bundle) -> Result<()> {
                 serde_json::from_value::<crate::bell_channels::BellChannels>(v.clone()).map(drop)
             }
             crate::local_subs::FILE_NAME => serde_json::from_value::<crate::local_subs::LocalSubs>(v.clone()).map(drop),
+            crate::watched::FILE_NAME => serde_json::from_value::<crate::watched::Watched>(v.clone()).map(drop),
             ACCOUNTS_FILE => serde_json::from_value::<crate::accounts::Store>(v.clone()).map(drop),
             _ => Ok(()),
         };

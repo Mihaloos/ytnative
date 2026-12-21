@@ -673,7 +673,13 @@ fn main() {
             // A speed engine B refused: the same video again, on the system player (the player
             // screen is replaced, so its Mount starts the playback).
             // Held while another app is in front: it would only play there unseen.
-            if let Some((video_id, playlist)) = rig.system_restart.take_if(|_| foreground) {
+            // Held too while a page or a menu covers the player; dropped once its video is left.
+            let gone = |v: &str, rig: &AppRig| rig.player_view.video_id != v || rig.player_view.phase == player::Phase::Idle;
+            if rig.system_restart.as_ref().is_some_and(|(v, _)| gone(v, &rig)) {
+                rig.system_restart = None;
+            }
+            let at_player = d.top_screen().map(|s| s.name()) == Some("player") || rig.mini.on;
+            if let Some((video_id, playlist)) = rig.system_restart.take_if(|_| foreground && at_player) {
                 if d.top_screen().map(|s| s.name()) == Some("player") {
                     d.request(MachineId::Nav, NavOp::Replace(YtArg::Player { video_id, playlist }));
                 } else if rig.mini.on {
@@ -684,9 +690,14 @@ fn main() {
             // The TV took the decoder back: the video starts again where it was once the app is in
             // front and the viewer is back (a key, or a return from another app). Started while
             // another app or the screensaver still holds the decoder, it would only be taken again.
+            if rig.decoder_restart.as_ref().is_some_and(|(v, _)| gone(v, &rig)) {
+                rig.decoder_restart = None;
+            }
+            // (Under the video's info page it waits until the player is back on top.)
+            let on_top = d.pages().last().is_some_and(|(_, n)| *n == "player") || rig.mini.on;
             if rig.decoder_restart.is_none() {
                 viewer_back = false;
-            } else if foreground && viewer_back {
+            } else if foreground && viewer_back && on_top {
                 viewer_back = false;
                 if let Some((video_id, playlist)) = rig.decoder_restart.take() {
                     let on_player = d.pages().last().is_some_and(|(_, n)| *n == "player");
@@ -1097,7 +1108,11 @@ fn main() {
         }
         log("ytnative: exit");
         // A video still in the mini player ends here: where it was is remembered.
-        rig.mini_close();
+        if rig.mini.on {
+            rig.mini_close();
+        } else if rig.player.active() {
+            rig.stop_video(); // the full-screen player's likewise
+        }
         // On the TV: unload the video, then leave at once. Tearing SDL down crashed every exit
         // (SIGSEGV in libSDL2 on its timer thread while SDL_Quit and the libraries' exit
         // handlers freed what it used); the system releases the window, the bus and the rest
@@ -1429,7 +1444,8 @@ fn color_key(act: &str, rig: &mut AppRig, d: &mut Dispatcher<YtHost>) {
                     rig.store.toast = Some(("No chapters".into(), rig.now_ms + 2500));
                 }
             } else if act == "comments" {
-                if rig.store.settings.child_mode {
+                // As the player's own button: none in child mode, nor for a kids profile.
+                if rig.store.settings.child_mode || rig.store.kids {
                     return;
                 }
                 d.request(MachineId::Nav, NavOp::Present(YtArg::Comments(video_id)));

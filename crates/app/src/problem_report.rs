@@ -220,9 +220,9 @@ const REMOVED_STREAM: &str = "<stream address removed>";
 const REMOVED: &str = "<removed>";
 
 /// Keys whose value is a secret wherever they appear (`key=value`, `"key": "value"`,
-/// `Key: value`). Matched without regard to case. `sid`, `gsessionid` and `loungeidtoken` are
-/// the lounge channel's session ids, which its failed requests print inside their address.
-const SECRET_KEYS: &[&str] = &["authorization", "access_token", "refresh_token", "id_token", "client_secret", "device_code", "set-cookie", "cookie", "sapisid", "bearer", "sid", "gsessionid", "loungeidtoken"];
+/// `Key: value`). Matched without regard to case. `sid`, `gsessionid`, `loungeidtoken` and `screenidsecret` are
+/// the lounge channel's ids and secret, which its failed requests print inside their address.
+const SECRET_KEYS: &[&str] = &["authorization", "access_token", "refresh_token", "id_token", "client_secret", "device_code", "set-cookie", "cookie", "sapisid", "bearer", "sid", "gsessionid", "loungeidtoken", "screenidsecret"];
 
 /// The log text made safe to show and to hand to a phone.
 pub fn scrub(text: &str) -> String {
@@ -344,7 +344,7 @@ mod tests {
 
     #[test]
     fn lounge_session_ids_are_cut() {
-        let s = scrub("lounge: long-poll failed: error sending request for url (https://www.youtube.com/api/lounge/bc/bind?device=LOUNGE_SCREEN&loungeIdToken=AGdO5p&SID=hYx_1-2&gsessionid=Qw3rTy&RID=rpc&TYPE=xmlhttp)");
+        let s = scrub("lounge: long-poll failed: error sending request for url (https://www.youtube.com/api/lounge/bc/bind?device=LOUNGE_SCREEN&screenIdSecret=s3cr3tX&loungeIdToken=AGdO5p&SID=hYx_1-2&gsessionid=Qw3rTy&RID=rpc&TYPE=xmlhttp)");
         assert!(!s.contains("AGdO5p") && !s.contains("hYx_1-2") && !s.contains("Qw3rTy"), "{s}");
         assert!(s.contains("RID=rpc") && s.contains("device=LOUNGE_SCREEN"), "{s}");
         // A word that only contains a key is not one.

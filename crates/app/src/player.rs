@@ -257,6 +257,8 @@ pub struct Player {
     /// Bumped by every start / stop: a resolve worker whose number is no longer current belongs to
     /// a video that was left and must not touch the status, load a pipeline or hand off.
     gen: Arc<std::sync::atomic::AtomicU64>,
+    /// The playback stopped last had failed on a refused stream (HTTP 403 / 410).
+    refused: bool,
     /// The "Same volume for every video" setting (applied in `tick`).
     pub same_volume: bool,
     leveller: crate::loudness::Leveller,
@@ -364,6 +366,7 @@ impl Player {
             feed: crate::feed::FeedPlayer::new(),
             handoff: Default::default(),
             gen: Default::default(),
+            refused: false,
             same_volume: true,
             leveller: Default::default(),
         }
@@ -393,8 +396,9 @@ impl Player {
         extras: ExtrasPrefs,
         start_ms: Option<u64>,
     ) {
-        let refused = matches!(&self.status.lock().unwrap().phase, Phase::Failed(e) if e.contains("HTTP 403") || e.contains("HTTP 410"));
         self.stop();
+        // Noted by `stop`: a restart has usually stopped the failed playback before it gets here.
+        let refused = std::mem::take(&mut self.refused);
         #[cfg(not(windows))]
         remove_manifests();
         if refused {
@@ -730,6 +734,7 @@ impl Player {
 
     /// Main thread. Unloads the pipeline (if any) and destroys the video window.
     pub fn stop(&mut self) {
+        self.refused |= matches!(&self.status.lock().unwrap().phase, Phase::Failed(e) if e.contains("HTTP 403") || e.contains("HTTP 410"));
         self.gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.handoff.lock().unwrap().take();
         if self.feed.active() {

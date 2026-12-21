@@ -298,7 +298,10 @@ fn step_setting(act: &Act, s: &mut crate::settings::Settings, dir: i32) {
 /// Whether a held Left / Right keeps stepping the row. A switch does not: held, it would flip on
 /// and off with every repeat, and "Audio only" restarts the stream at each flip.
 fn repeats(act: &Act) -> bool {
-    !matches!(act, Act::AudioOnly | Act::VideoDetails | Act::Bell | Act::ShufflePlaylist | Act::Reshuffle)
+    !matches!(
+        act,
+        Act::AudioOnly | Act::VideoDetails | Act::Bell | Act::ShufflePlaylist | Act::Reshuffle | Act::SubBold | Act::SbChannel(_) | Act::Subtitles | Act::Filter(4..=6)
+    )
 }
 
 pub(crate) fn step_speed(current: f32, dir: i32) -> f32 {

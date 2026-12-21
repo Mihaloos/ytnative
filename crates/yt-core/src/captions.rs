@@ -93,11 +93,11 @@ pub fn parse(body: &str, auto: bool) -> Vec<Cue> {
     }
 }
 
-/// The cue showing at `pos_ms` (cues sorted by start). With overlaps, the latest-started wins.
+/// The cue showing at `pos_ms` (cues sorted by start). With overlaps, the latest-started of those
+/// still showing wins: a long cue comes back once a short one over it ends.
 pub fn cue_at(cues: &[Cue], pos_ms: u64) -> Option<&Cue> {
     let n = cues.partition_point(|c| c.start_ms <= pos_ms);
-    let c = cues.get(n.checked_sub(1)?)?;
-    (pos_ms < c.end_ms).then_some(c)
+    cues[..n].iter().rev().find(|c| pos_ms < c.end_ms)
 }
 
 // ---------- WebVTT ----------
@@ -372,6 +372,10 @@ mod tests {
         assert_eq!(cue_at(c, 22_000).unwrap().text, "We're no strangers to\nlove. You know");
         assert!(cue_at(c, 18_795).is_none());
         assert!(cue_at(c, 100).is_none());
+        // A long cue shows again once a short one over it ended.
+        let over = [Cue { start_ms: 0, end_ms: 10_000, text: "long".into() }, Cue { start_ms: 2_000, end_ms: 4_000, text: "short".into() }];
+        assert_eq!(cue_at(&over, 3_000).unwrap().text, "short");
+        assert_eq!(cue_at(&over, 5_000).unwrap().text, "long");
     }
 
     #[test]

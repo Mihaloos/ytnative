@@ -604,6 +604,10 @@ pub fn sync_identities(http: &reqwest::blocking::Client, cfg: &TvConfig) -> Resu
         let mut s = Store::load()?;
         let before = s.clone();
         let refresh = a.token.refresh_token.clone();
+        // Signed out (or removed) while the list was on its way: it does not come back.
+        if !s.accounts.iter().any(|x| x.token.refresh_token == refresh) {
+            continue;
+        }
         // Identities YouTube no longer lists for this sign-in (not the one asked with, nor one
         // still without its profile: its id is a local one).
         let gone: Vec<String> = s

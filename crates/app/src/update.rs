@@ -109,7 +109,10 @@ fn check(prompt: bool) {
     plx_machine::present::wake_from_worker();
     let started = plx_base::task::spawn("update-check", move || {
         let r = fetch_latest();
-        let _ = std::fs::write(stamp_path(), now_secs().to_string());
+        // A check that failed (the TV's network not up yet) is tried again at the next start.
+        if r.is_ok() {
+            let _ = std::fs::write(stamp_path(), now_secs().to_string());
+        }
         *FOUND.lock().unwrap() = r.as_ref().ok().filter(|rel| newer(&rel.version, current_version())).cloned();
         set(match r {
             Ok(rel) if newer(&rel.version, current_version()) => {

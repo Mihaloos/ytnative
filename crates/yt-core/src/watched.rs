@@ -7,7 +7,7 @@ use crate::model::Item;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-const FILE: &str = "watched.json";
+pub const FILE_NAME: &str = "watched.json";
 const CAP: usize = 5000;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -21,7 +21,7 @@ pub struct Watched {
 
 impl Watched {
     pub fn load() -> Self {
-        Self::load_from(&crate::paths::data_file(FILE))
+        Self::load_from(&crate::paths::data_file(FILE_NAME))
     }
 
     pub fn load_from(path: &Path) -> Self {

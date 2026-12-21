@@ -425,6 +425,13 @@ impl BrowseScreen {
         self.groups_rev_seen = rev;
         // A group on screen that was deleted: back to the section.
         self.leave_missing_section(cx, fx);
+        // One that was renamed: the title follows.
+        if let Some((FeedKey::Group(id), title)) = &mut self.shown {
+            if let Some((_, t)) = cx.views.store.groups.iter().find(|(g, _)| g == id) {
+                title.clone_from(t);
+                fx.invalidate(plx_machine::present::Provenance::Lifecycle);
+            }
+        }
         for key in [FeedKey::Section(Section::Channels), FeedKey::Section(Section::Subscriptions)] {
             if !cx.views.store.signed_in && cx.views.store.feed(&key).is_some() {
                 fx.push(Fx::App(YtFx::Load(key)));

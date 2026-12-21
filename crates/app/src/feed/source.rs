@@ -309,6 +309,28 @@ fn ranged_client() -> reqwest::Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(20)).build()
 }
 
+/// Failed fetches in a row after which a ranged fetcher gives up.
+const MAX_FAILURES: u64 = 5;
+
+/// Counts a failed fetch: true when the fetcher is to give up. While the lane still holds media
+/// the last tries are not used up, so a short network outage plays through on what is buffered
+/// (the fetcher ended for good after some 10 s, and the video with it, 30 s of it at hand).
+fn gives_up(lane: &Lane, failures: &mut u64) -> bool {
+    *failures += 1;
+    if !lane.is_empty() {
+        *failures = (*failures).min(MAX_FAILURES - 1);
+    }
+    *failures >= MAX_FAILURES
+}
+
+/// The wait before the next try, longer each time; a stop or a seek ends it.
+fn retry_wait(failures: u64, abort: &dyn Fn() -> bool) {
+    let until = Instant::now() + Duration::from_millis(500 * failures);
+    while Instant::now() < until && !abort() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Ranged fetcher for one direct-URL format.
 pub fn run_ranged(fmt: serde_json::Value, ua: String, lane: Arc<Lane>, ctl: Arc<SourceCtl>, kind: Kind, refresh: Option<Refresh>) {
     let http = match ranged_client() {
@@ -415,11 +437,10 @@ pub fn run_ranged(fmt: serde_json::Value, ua: String, lane: Arc<Lane>, ctl: Arc<
                             continue;
                         }
                     }
-                    failures += 1;
-                    if failures >= 5 {
+                    if gives_up(&lane, &mut failures) {
                         return lane.fail(format!("itag {}: {e:#}", track.itag));
                     }
-                    std::thread::sleep(Duration::from_millis(500 * failures));
+                    retry_wait(failures, &abort);
                 }
             }
             continue;
@@ -453,11 +474,10 @@ pub fn run_ranged(fmt: serde_json::Value, ua: String, lane: Arc<Lane>, ctl: Arc<
                         continue;
                     }
                 }
-                failures += 1;
-                if failures >= 5 {
+                if gives_up(&lane, &mut failures) {
                     return lane.fail(format!("itag {}: {e:#}", track.itag));
                 }
-                std::thread::sleep(Duration::from_millis(500 * failures));
+                retry_wait(failures, &abort);
             }
         }
     }
@@ -754,6 +774,21 @@ mod tests {
     const FULL: Fill = Fill { room: false, empty: false, under_ceiling: true };
     const EMPTY: Fill = Fill { room: true, empty: true, under_ceiling: true };
     const SOME: Fill = Fill { room: true, empty: false, under_ceiling: true };
+
+    #[test]
+    fn a_fetcher_gives_up_only_with_nothing_left_to_play() {
+        let lane = Lane::default();
+        lane.reset(1);
+        assert!(lane.push(1, Unit { pts_ns: 0, dur_ns: 1, key: true, data: vec![0; 4].into() }));
+        let mut n = 0;
+        for _ in 0..20 {
+            assert!(!gives_up(&lane, &mut n), "media at hand: it keeps trying");
+        }
+        lane.pop();
+        assert!(gives_up(&lane, &mut n), "played out");
+        let mut n = 0;
+        assert_eq!((0..5).filter(|_| gives_up(&lane, &mut n)).count(), 1, "empty from the start: the fifth failure");
+    }
 
     #[test]
     fn sabr_polls_for_a_starved_lane_under_the_ceiling() {

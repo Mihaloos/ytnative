@@ -1,0 +1,13 @@
+- Fixed: leaving the app with EXIT during a full-screen video, or the TV ending it in the background, lost the place in the video; it is now saved
+- Fixed: changing the quality, the audio track or Audio only (and an automatic restart after an error or on a slow connection) keeps the playback speed and the picture fit; they went back to the defaults
+- Fixed: a short network outage no longer ends a video that still has buffered media to play (ytnative's own player engine)
+- Fixed: a video that has to start again (after an error, or when the TV took its decoder back) does so once you are back from its info page or a menu, instead of staying stopped
+- Fixed: speed changes on webOS 4 and webOS TV Lite: a pause to buffer is no longer taken for "speed not available", and going back to 1x right after a seek works
+- Fixed: holding OK in the player acts once, instead of pausing and playing over and over; holding Left / Right no longer flips on/off rows in menus back and forth
+- Fixed: a long subtitle comes back once a shorter one shown over it ends; a subtitle language changed while subtitles are off is loaded when you turn them on
+- Fixed: the sleep timer still pauses playback when it runs out while the next video is loading
+- Fixed: a playlist you left no longer loads again in the background, or carries on after a video started from a phone
+- Fixed: backups include the videos you marked as watched (a new backup is needed; older versions of the app can't restore it)
+- Fixed: an account removed or signed out just as the account list was refreshing could come back
+- Fixed: the problem report also hides the phone connection's secret, which a failed connection could write to the log
+- Fixed: smaller things: "newest first" search results with "watching" in the channel's name, a renamed channel group's title, switches drawn on the wrong rows of the Interface settings, card menu options in the settings search, and the update check, which is tried again at the next start if the network wasn't up

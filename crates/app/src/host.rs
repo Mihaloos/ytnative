@@ -648,6 +648,8 @@ pub struct AppRig {
     pub system_restart: Option<(String, Option<String>)>,
     /// The speed that restart keeps, for that video only.
     restart_rate: Option<(String, f32)>,
+    /// The picture fit (Fill, Zoom) such a restart keeps, for that video only.
+    restart_zoom: Option<(String, crate::player::Zoom)>,
     /// The last video restarted for a refused speed: refused again (engine B is the only engine
     /// for it), it goes back to 1x instead of restarting over and over (#62).
     speed_restarted: Option<String>,
@@ -773,6 +775,7 @@ impl AppRig {
             empty_page_tries: Default::default(),
             pins_account: String::new(),
             restart_rate: None,
+            restart_zoom: None,
             speed_restarted: None,
             quality_cap: None,
             quality_pick: None,
@@ -884,6 +887,7 @@ impl AppRig {
         self.subs_global = None;
         self.store.local = yt_core::local_playlists::Store::load();
         self.store.resume = yt_core::memory::PlayerMemory::load();
+        self.store.watched = yt_core::watched::Watched::load();
         self.local_feeds();
         self.refresh_groups();
     }
@@ -1208,7 +1212,8 @@ impl AppRig {
     /// from its watch page, and loads more of a mix as playback nears the end of what is known.
     fn follow_queue(&mut self) {
         let current = self.player_view.video_id.clone();
-        if current.is_empty() {
+        // A stopped player still names its last video: a queue that ended with it stays ended.
+        if current.is_empty() || self.player_view.phase == Phase::Idle {
             return;
         }
         if self.queue_panel_for != current {
@@ -1600,9 +1605,8 @@ impl AppRig {
             } else if !v.is_empty() {
                 crate::log(&format!("speed {}x refused by engine B; restarting {v} on the system player", self.player_view.rate));
                 self.feed_no_rate = true;
-                self.restart_rate = Some((v.clone(), self.player_view.rate));
                 self.speed_restarted = Some(v.clone());
-                self.pending_start = Some((v.clone(), self.player_view.position_ms));
+                self.restart_here(&v);
                 self.system_restart = Some((v, self.current_playlist.clone()));
                 self.store.toast("This speed needs the system player: switching", now_ms);
             }
@@ -1618,7 +1622,7 @@ impl AppRig {
                 (None, Some(h)) if !v.is_empty() => {
                     crate::log(&format!("slow connection: restarting {v} at {h}p"));
                     self.quality_cap = Some((v.clone(), h));
-                    self.pending_start = Some((v.clone(), self.player_view.position_ms));
+                    self.restart_here(&v);
                     self.system_restart = Some((v, self.current_playlist.clone()));
                     self.store.toast(crate::i18n::tr("Slow connection: playing in {}p").replace("{}", &h.to_string()), now_ms);
                 }
@@ -1636,7 +1640,7 @@ impl AppRig {
             let v = self.player_view.video_id.clone();
             if !v.is_empty() {
                 crate::log(&format!("decoder taken back: {v} restarts at {} ms when the viewer is back{}", self.player_view.position_ms, if paused { ", paused" } else { "" }));
-                self.pending_start = Some((v.clone(), self.player_view.position_ms));
+                self.restart_here(&v);
                 // Not also the error retry below: the revoke ends the pipeline with an error, and
                 // once the frame loop has taken the restart, that retry started the video a
                 // second time (from its saved resume point, not from here).
@@ -1676,7 +1680,7 @@ impl AppRig {
                     crate::log(&format!("playback error at {} ms ({e}): restarting {v} once", self.player_view.position_ms));
                     self.played = None;
                     self.error_retried = Some(v.clone());
-                    self.pending_start = Some((v.clone(), self.player_view.position_ms));
+                    self.restart_here(&v);
                     self.system_restart = Some((v, self.current_playlist.clone()));
                 }
             }
@@ -1708,7 +1712,10 @@ impl AppRig {
         let starting = subs && wanted && !can_load && !matches!(self.player_view.phase, Phase::Idle | Phase::Failed(_));
         if !starting {
             self.subtitles_were = subs;
-            self.subtitle_language_was = self.store.settings.subtitle_language.clone();
+            // The language of what is loaded: one changed while they are off loads once they are on.
+            if subs {
+                self.subtitle_language_was = self.store.settings.subtitle_language.clone();
+            }
         }
         if let Some((_, until)) = &self.store.toast {
             if now_ms > *until {
@@ -1741,6 +1748,8 @@ impl AppRig {
                     self.store.sleep = Some(crate::store::SleepTimer::start(t.mins, now_ms));
                     self.store.toast(crate::i18n::tr("Sleep timer: {}").replace("{}", &crate::settings::sleep_label(t.mins)), now_ms);
                 }
+                // Between two videos (or loading after a seek): it pauses once the video plays.
+                crate::store::SleepStep::Lapse if matches!(self.player_view.phase, Phase::Resolving | Phase::Loading) => {}
                 crate::store::SleepStep::Lapse => {
                     self.store.sleep = None;
                     if self.player_view.phase == Phase::Playing {
@@ -1763,6 +1772,12 @@ impl AppRig {
         if self.player_view.phase == Phase::Playing {
             if let Some(r) = self.pending_rate.take() {
                 self.player.set_rate(r);
+            }
+            // (The crop needs the picture's size, and the whole screen.)
+            if self.player_view.width > 0 && !self.mini.on && self.video_target == crate::mini::FULL {
+                if let Some((_, z)) = self.restart_zoom.take().filter(|(v, _)| *v == self.player_view.video_id) {
+                    self.player.set_zoom(z);
+                }
             }
         }
         self.sponsorblock(now_ms);
@@ -2392,8 +2407,9 @@ impl AppRig {
         if self.resume_late.take().is_some() {
             self.away_paused = true;
         }
+        // (The full-screen player's too: the TV may end the app while it is behind another.)
+        self.save_position();
         if self.mini.on {
-            self.save_position();
             // Its clocks stand still behind another app: the keys go back to the page now.
             self.mini.goes_behind();
         }
@@ -2692,6 +2708,9 @@ impl AppRig {
         // applied once the video's channel is known (`late_channel_speed`).
         self.channel_speed_for = if channel.is_some() { video_id.clone() } else { String::new() };
         let reload = self.restart_rate.take().filter(|(v, _)| *v == video_id).map(|(_, r)| r);
+        if reload.is_some() {
+            self.channel_speed_for = video_id.clone(); // it keeps its speed
+        }
         let speed = crate::playback_rules::start_speed(s.remember_speed, s.speed, channel.as_deref(), &s.speed_by_channel, memory.video_speed.peek(&video_id).copied(), reload);
         self.pending_rate = (!crate::playback_rules::is_normal(speed)).then_some(speed);
         self.current_playlist = playlist.clone();
@@ -2728,6 +2747,16 @@ impl AppRig {
         self.place_on_play = true;
         self.viewer_pause_ms = None;
         self.resume_late = None;
+    }
+
+    /// The video starts again in place (another quality or audio track, a retry): from where it
+    /// is, at the speed it plays at, whatever the speed settings remember.
+    fn restart_here(&mut self, video_id: &str) {
+        let v = &self.player_view;
+        self.pending_start = Some((video_id.to_string(), v.position_ms));
+        let rate = self.pending_rate.unwrap_or(v.rate);
+        self.restart_rate = (rate > 0.0).then(|| (video_id.to_string(), rate));
+        self.restart_zoom = (v.zoom != Default::default()).then(|| (video_id.to_string(), v.zoom));
     }
 
     /// Remembers where the playing video is, for resuming it and for its card's progress.
@@ -2948,13 +2977,19 @@ fn run_action(session: &Mutex<Option<yt_core::session::Session>>, a: &UserAction
         UserAction::SwitchAccount(id) => {
             return match yt_core::accounts::switch(id) {
                 Ok(()) => ("Switched account".into(), true),
-                Err(e) => (format!("Couldn't switch: {e}"), false),
+                Err(e) => {
+                    crate::log(&format!("accounts: switch: {e:#}"));
+                    ("That didn't work, try again".into(), false)
+                }
             }
         }
         UserAction::UseAsGuest => {
             return match yt_core::accounts::use_as_guest() {
                 Ok(()) => ("Watching as a guest".into(), true),
-                Err(e) => (format!("Couldn't switch: {e}"), false),
+                Err(e) => {
+                    crate::log(&format!("accounts: switch: {e:#}"));
+                    ("That didn't work, try again".into(), false)
+                }
             }
         }
         UserAction::RemoveAccount(id) => {
@@ -3313,7 +3348,7 @@ impl Rig<YtHost> for AppRig {
                     crate::log(&format!("quality: {v} at {}", if h == 0 { "the setting's maximum".to_string() } else { format!("{h}p") }));
                     self.quality_pick = (h > 0).then(|| (v.clone(), h));
                     self.quality_cap = None;
-                    self.pending_start = Some((v.clone(), self.player_view.position_ms));
+                    self.restart_here(&v);
                     // Restart this video at the chosen quality at the same position.
                     let playlist = self.current_playlist.clone();
                     self.start_video(from, v, playlist);
@@ -3327,7 +3362,7 @@ impl Rig<YtHost> for AppRig {
                 self.save_settings();
                 if !v.is_empty() {
                     self.audio_choice = Some((v.clone(), t));
-                    self.pending_start = Some((v.clone(), self.player_view.position_ms));
+                    self.restart_here(&v);
                     // Restart this video with the new audio track at the same position.
                     let playlist = self.current_playlist.clone();
                     self.start_video(from, v, playlist);
@@ -3340,7 +3375,7 @@ impl Rig<YtHost> for AppRig {
                 self.store.toast(label, self.now_ms);
                 if !v.is_empty() && self.player_view.audio_only != on {
                     crate::log(&format!("audio only {}: restarting {v} at {} ms", if on { "on" } else { "off" }, self.player_view.position_ms));
-                    self.pending_start = Some((v.clone(), self.player_view.position_ms));
+                    self.restart_here(&v);
                     // Restart this video with or without its picture at the same position.
                     let playlist = self.current_playlist.clone();
                     self.start_video(from, v, playlist);

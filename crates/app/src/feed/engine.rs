@@ -538,6 +538,9 @@ fn session(sh: &Arc<Shared>, plan: &Plan, ctl: &SourceCtl, video: &Lane, audio: 
     // Playback speed asked for; applied once playing and again after every Play (a reload or a
     // seek that rebuilds the pipeline starts at normal speed).
     let mut rate: f32 = 1.0;
+    // The speed the loaded pipeline was last told. A native Seek keeps it (`rate` is 1.0 then, so
+    // that the speed is sent again); only a new pipeline is back at 1x.
+    let mut pipe_rate: f32 = 1.0;
     // The speed asked for. It is sent once the pipeline is playing and has shown a frame (a
     // SetPlayRate before the first frame stalls the picture on the C3; youtube-webos-cobalt-adfree
     // found the same), after every Play, seek and reload.
@@ -609,16 +612,17 @@ fn session(sh: &Arc<Shared>, plan: &Plan, ctl: &SourceCtl, video: &Lane, audio: 
                     sys::set_volume(v);
                 }
                 Cmd::Rate(r) => {
-                    if (r - wanted).abs() <= 0.001 {
+                    let leaves = (r - 1.0).abs() <= 0.01 && (pipe_rate - 1.0).abs() > 0.01;
+                    if (r - wanted).abs() <= 0.001 && !leaves {
                         // The same speed again: nothing to do.
-                    } else if (r - 1.0).abs() > 0.01 || (rate - 1.0).abs() <= 0.01 {
+                    } else if !leaves {
                         // Sent by the step below once a frame shows.
                         wanted = r;
                     } else {
                         // Back to normal: the firmware answers SetPlayRate 1.0 with success and
                         // keeps the old speed (youtube-webos-cobalt-adfree found the same), so the
                         // pipeline is reloaded at the current position, which starts at 1x.
-                        crate::log(&format!("feed: speed {rate} -> 1: reloading at the current position"));
+                        crate::log(&format!("feed: speed {pipe_rate} -> 1: reloading at the current position"));
                         reanchor(&mut base, &mut play_at, rate, true);
                         rate = 1.0;
                         wanted = 1.0;
@@ -628,7 +632,10 @@ fn session(sh: &Arc<Shared>, plan: &Plan, ctl: &SourceCtl, video: &Lane, audio: 
                             trick = false;
                             payload = plain_payload.clone();
                         }
-                        seek_to = Some(sh.status.lock().unwrap().position_ms);
+                        // A seek asked for just before keeps its target.
+                        if seek_to.is_none() {
+                            seek_to = Some(sh.status.lock().unwrap().position_ms);
+                        }
                     }
                 }
             }
@@ -706,6 +713,7 @@ fn session(sh: &Arc<Shared>, plan: &Plan, ctl: &SourceCtl, video: &Lane, audio: 
                 }
                 pipe.close(sh);
                 pipe = Pipe::open(&payload, sh, load_wait)?;
+                pipe_rate = 1.0;
                 if let Some(v) = volume {
                     sys::set_volume(v);
                 }
@@ -772,6 +780,7 @@ fn session(sh: &Arc<Shared>, plan: &Plan, ctl: &SourceCtl, video: &Lane, audio: 
             if ok {
                 reanchor(&mut base, &mut play_at, rate, true);
                 rate = wanted;
+                pipe_rate = wanted;
                 probe_rate = true;
                 rate_probe = None;
             } else {
@@ -780,7 +789,8 @@ fn session(sh: &Arc<Shared>, plan: &Plan, ctl: &SourceCtl, video: &Lane, audio: 
                 sh.status.lock().unwrap().rate_refused = true;
             }
         }
-        if pres != PRES_NONE && probe_rate && !priming && !user_paused && seeking.is_none() {
+        // Not through a rebuffering pause: the picture stands still then at any speed.
+        if pres != PRES_NONE && probe_rate && rebuffering.is_none() && !priming && !user_paused && seeking.is_none() {
             match rate_probe {
                 None => rate_probe = Some((Instant::now(), pres)),
                 Some((t0, p0)) if t0.elapsed() >= RATE_PROBE => {
@@ -907,6 +917,7 @@ fn session(sh: &Arc<Shared>, plan: &Plan, ctl: &SourceCtl, video: &Lane, audio: 
                     sys::pause();
                     reanchor(&mut base, &mut play_at, rate, false);
                     rebuffering = Some(Instant::now());
+                    rate_probe = None;
                     set_buffering(sh, true);
                     if slow_watch.note(started.elapsed().as_millis() as u64) {
                         crate::log("feed: rebuffered twice within a minute: asking for a lower quality");

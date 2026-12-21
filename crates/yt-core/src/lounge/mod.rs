@@ -470,7 +470,7 @@ impl LoungeScreen {
             ("zx", zx()),
         ]);
         let url = format!("{BASE}/bc/bind?{}", query(&q));
-        let mut resp = self.inner.http.get(url).header("Origin", ORIGIN).timeout(timeout).send()?;
+        let mut resp = self.inner.http.get(url).header("Origin", ORIGIN).timeout(timeout).send().map_err(reqwest::Error::without_url)?;
         let code = resp.status().as_u16();
         if code != 200 {
             return Err(HttpStatus(code).into());
@@ -518,7 +518,9 @@ impl LoungeScreen {
             .header("Origin", ORIGIN)
             .header("Content-Type", "application/x-www-form-urlencoded")
             .body(body)
-            .send()?;
+            .send()
+            // Its address holds the lounge's secret and session ids: not for the log.
+            .map_err(reqwest::Error::without_url)?;
         let code = resp.status().as_u16();
         if code != 200 {
             return Err(HttpStatus(code).into());

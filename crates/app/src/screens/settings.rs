@@ -92,7 +92,7 @@ fn find(query: &str, s: &Settings) -> Vec<Hit> {
     for page in SEARCHED {
         for (i, it) in items(page, s).iter().enumerate() {
             let Some(l) = label_of(it, s) else { continue };
-            if super::settings_search::matches(&words, crate::i18n::tr(l), l) {
+            if super::settings_search::matches(&words, &hit_name(l), l) {
                 out.push((page, i, l));
             }
         }
@@ -174,7 +174,17 @@ fn card_label(key: &str) -> Option<&'static str> {
 
 /// A card-menu item's name on the "Card menu" page: its label without "Card menu: ", translated.
 fn card_name(key: &str) -> String {
-    let Some(label) = card_label(key) else { return key.to_string() };
+    card_label(key).map_or_else(|| key.to_string(), label_name)
+}
+
+/// A found row's name in the settings search. A card-menu item may be in the table only without
+/// its "Card menu: ".
+fn hit_name(label: &'static str) -> String {
+    let t = crate::i18n::tr(label);
+    if t == label && label.starts_with("Card menu: ") { label_name(label) } else { t.to_string() }
+}
+
+fn label_name(label: &'static str) -> String {
     let bare = label.trim_start_matches("Card menu: ");
     let t = crate::i18n::tr(bare);
     if t != bare || crate::i18n::tr(label) == label {
@@ -699,8 +709,9 @@ pub struct SettingsScreen {
     right_last: std::cell::Cell<[usize; SLOTS]>,
     /// The first option row shown, per slot ([`Self::top`]).
     tops: std::cell::Cell<[usize; SLOTS]>,
-    /// Which option rows are on / off switches, by page and row (worked out once: it never changes).
-    switches: std::cell::RefCell<std::collections::HashMap<(u8, usize), bool>>,
+    /// Which option rows are on / off switches, by page and label (worked out once: it never
+    /// changes; rows come and go within a page, so not by their place).
+    switches: std::cell::RefCell<std::collections::HashMap<(u8, &'static str), bool>>,
     /// A focus the screen moved itself (into a category's options, BACK out of them).
     focus_req: std::cell::Cell<Option<u32>>,
     /// An option's drop-down list, while open.
@@ -1350,7 +1361,7 @@ impl SettingsScreen {
             let used = match item {
                 Item::Opt(label, get, change) => {
                     let v = get(s);
-                    let on_off = *self.switches.borrow_mut().entry((self.shown(cx) as u8, i)).or_insert_with(|| is_switch(s, *get, *change));
+                    let on_off = *self.switches.borrow_mut().entry((self.shown(cx) as u8, *label)).or_insert_with(|| is_switch(s, *get, *change));
                     if on_off {
                         switch(p, right - SWITCH_W, r.y + (r.h - SWITCH_H) / 2.0, v == "On", focused);
                         SWITCH_W
@@ -1391,7 +1402,8 @@ impl SettingsScreen {
                 // A channel's name: shown as it is.
                 Item::Blocked(b) => s.blocked_channels.get(*b).cloned().unwrap_or_default(),
                 Item::CardItem(c) => s.card_menu.get(*c).map(|k| card_name(k)).unwrap_or_default(),
-                Item::Opt(l, ..) | Item::Page(l, _) | Item::Action(l, _) | Item::Info(l, _) | Item::Text(l, ..) | Item::Hit(_, _, l) => crate::i18n::tr(l).to_string(),
+                Item::Opt(l, ..) | Item::Page(l, _) | Item::Action(l, _) | Item::Info(l, _) | Item::Text(l, ..) => crate::i18n::tr(l).to_string(),
+                Item::Hit(_, _, l) => hit_name(l),
             };
             let label_ink = match item {
                 _ if focused || moving => ui::WHITE,
