@@ -516,6 +516,10 @@ struct QueueWindow {
 const REPLACE: [i32; 4] = [i32::MIN; 4];
 /// How long after a return to the front the mini player's picture is placed a second time.
 const REPLACE_AFTER_MS: u32 = 700;
+/// How long no screen saver may show before a video it took the decoder from comes back: the TV
+/// ends a video saver as its Dolby Vision clip starts and Glasshouse starts it again a second
+/// later (webOS 10.3); the video coming back between the two would take the decoder again.
+const SAVER_GONE_MS: u32 = 4000;
 
 pub struct AppRig {
     /// Video window: where it is going, where it is (animated), what was last applied.
@@ -616,6 +620,12 @@ pub struct AppRig {
     /// A video restarted after the TV took the decoder back while it was paused: paused again
     /// as soon as it plays, so the viewer finds it as they left it.
     restart_paused: Option<String>,
+    /// The screen saver starts seen (`crate::saver::starts`), and whether this app let the
+    /// decoder go for the saver showing now (`AppRig::screen_saver`).
+    saver_starts: u32,
+    saver_released: bool,
+    /// Since when no saver shows after one took the decoder ([`SAVER_GONE_MS`]).
+    saver_gone_at: Option<u32>,
     /// The playing video was paused because the app went behind another one, not by the viewer
     /// (`pause_for_background` sets it; a return to the front, the viewer's own pause or the
     /// window closing clear it).
@@ -764,6 +774,9 @@ impl AppRig {
             system_restart: None,
             decoder_restart: None,
             restart_paused: None,
+            saver_starts: 0,
+            saver_released: false,
+            saver_gone_at: None,
             away_paused: false,
             replace_at: None,
             place_on_play: false,
@@ -2424,6 +2437,48 @@ impl AppRig {
         if crate::mini::background_pause_is_own(ago, self.restart_paused.is_some()) {
             self.away_paused = true;
         }
+    }
+
+    /// The TV's screen saver (`crate::saver`), each frame. A saver that starts over a paused
+    /// video gets the decoder: a paused pipeline keeps it, and a saver playing video (Glasshouse's)
+    /// showed its clock on black. The video is unloaded where it is and comes back as after the
+    /// TV took the decoder (`decoder_restart`, paused again): once the saver is gone, or at a key.
+    /// True when the saver is gone ([`SAVER_GONE_MS`] without one): the frame loop starts the
+    /// video again now.
+    pub fn screen_saver(&mut self, starts: u32, showing: bool) -> bool {
+        if starts != self.saver_starts && showing {
+            self.saver_starts = starts;
+            let v = self.player_view.video_id.clone();
+            if self.player_view.phase == Phase::Paused && !v.is_empty() && self.decoder_restart.is_none() {
+                crate::log(&format!("screen saver: {v} lets the decoder go at {} ms, paused", self.player_view.position_ms));
+                self.save_position();
+                self.pending_start = Some((v.clone(), self.player_view.position_ms));
+                self.played = None;
+                self.restart_paused = Some(v.clone());
+                self.decoder_restart = Some((v, self.current_playlist.clone()));
+                self.player.stop();
+                self.saver_released = true;
+            }
+        }
+        if !self.saver_released {
+            return false;
+        }
+        // Started again by a key meanwhile: nothing left to do.
+        if self.decoder_restart.is_none() {
+            (self.saver_released, self.saver_gone_at) = (false, None);
+            return false;
+        }
+        if showing {
+            self.saver_gone_at = None;
+            return false;
+        }
+        let since = *self.saver_gone_at.get_or_insert(self.now_ms);
+        if self.now_ms.wrapping_sub(since) < SAVER_GONE_MS {
+            return false;
+        }
+        (self.saver_released, self.saver_gone_at) = (false, None);
+        crate::log("screen saver: gone; the video comes back");
+        true
     }
 
     /// The viewer asked for a pause (`pause`) or for the video to play, by a key, a click or a

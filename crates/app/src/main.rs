@@ -21,6 +21,7 @@ mod jail;
 mod live_chat;
 #[cfg(not(windows))]
 mod relaunch;
+mod saver;
 #[cfg(not(windows))]
 mod voice;
 mod lounge;
@@ -294,6 +295,8 @@ fn main() {
         voice::start();
         #[cfg(not(windows))]
         net::start();
+        #[cfg(not(windows))]
+        saver::start();
         #[cfg(not(windows))]
         voice::repair();
         #[cfg(not(windows))]
@@ -686,6 +689,10 @@ fn main() {
                     // No player page to replace: the mini player starts it again in its window.
                     rig.mini_restart(video_id, playlist);
                 }
+            }
+            // A screen saver over a paused video took its decoder; gone again: the video is back.
+            if rig.screen_saver(saver::starts(), saver::showing()) {
+                viewer_back = true;
             }
             // The TV took the decoder back: the video starts again where it was once the app is in
             // front and the viewer is back (a key, or a return from another app). Started while
