@@ -693,7 +693,7 @@ fn main() {
                 }
             }
             // A screen saver over a paused video took its decoder; gone again: the video is back.
-            if rig.screen_saver(now, saver::starts(), saver::showing()) {
+            if rig.screen_saver(saver::starts(), saver::showing()) {
                 viewer_back = true;
             }
             // The TV took the decoder back: the video starts again where it was once the app is in
