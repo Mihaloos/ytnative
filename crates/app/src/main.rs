@@ -529,8 +529,10 @@ fn main() {
                             }
                             continue;
                         }
-                        // BACK and EXIT leave the player instead: they start nothing again.
-                        if state & 0xff != 0 && !matches!(wcode, 461 | 482 | 505) {
+                        // BACK and EXIT leave the player instead: they start nothing again. Nor
+                        // does a key over a screen saver: it closes the saver, whose video would
+                        // lose the decoder again (the video comes back once the saver is gone).
+                        if state & 0xff != 0 && !matches!(wcode, 461 | 482 | 505) && !saver::showing() {
                             viewer_back = true;
                         }
                         // An arrow key puts the pointer away (D-pad mode).
