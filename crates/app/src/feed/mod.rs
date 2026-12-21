@@ -155,11 +155,13 @@ impl FeedPlayer {
             .and_then(|s| s.parse().ok())
             .unwrap_or(resolved.length_secs * 1000);
         // What the resolve already filled in for this video (the qualities and audio languages
-        // it offers, the chosen track) is kept: the menu offers them.
+        // it offers, the chosen track) is kept: the menu offers them. So is its info (the watch
+        // page, votes, segments): the page shows it on while the video loads again.
         let mut st = self.status.lock().unwrap();
-        let kept = (st.video_id == video_id).then(|| (std::mem::take(&mut st.qualities), std::mem::take(&mut st.audio_tracks), st.audio_track.take(), st.paid_promotion));
-        let (qualities, audio_tracks, audio_track, paid_promotion) = kept.unwrap_or_default();
+        let kept = (st.video_id == video_id).then(|| (std::mem::take(&mut st.qualities), std::mem::take(&mut st.audio_tracks), st.audio_track.take(), st.paid_promotion, std::mem::take(&mut st.extras)));
+        let (qualities, audio_tracks, audio_track, paid_promotion, extras) = kept.unwrap_or_default();
         *st = Status {
+            extras,
             qualities,
             audio_tracks,
             audio_track,

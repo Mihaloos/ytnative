@@ -2609,6 +2609,14 @@ impl AppRig {
 
     /// The video in the mini player starts again (another engine, after an error or the decoder
     /// taken back; `pending_start` says where) and stays in the window.
+    /// The video of the player page starts again in that page (after the TV took its decoder):
+    /// its title, info and controls stay up. A new player page in its place blanked them and
+    /// loaded them all again before the picture was back.
+    pub fn restart_in_page(&mut self, video_id: String, playlist: Option<String>) {
+        let from = self.queue_from.unwrap_or(MachineId::Nav);
+        self.start_video(from, video_id, playlist);
+    }
+
     pub fn mini_restart(&mut self, video_id: String, playlist: Option<String>) {
         self.stop_video();
         self.mini.ended_handled = false;

@@ -713,7 +713,7 @@ fn main() {
                     let on_player = d.pages().last().is_some_and(|(_, n)| *n == "player");
                     if on_player && rig.player_view.video_id == video_id {
                         log(&format!("decoder taken back: restarting {video_id}"));
-                        d.request(MachineId::Nav, NavOp::Replace(YtArg::Player { video_id, playlist }));
+                        rig.restart_in_page(video_id, playlist);
                     } else if rig.mini.on && rig.player_view.video_id == video_id {
                         log(&format!("decoder taken back: restarting {video_id} in the mini player"));
                         rig.mini_restart(video_id, playlist);

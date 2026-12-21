@@ -410,7 +410,18 @@ impl Player {
         let gen = self.gen.clone();
         // The video is known from the start (the phone's queue updates, history, a restart of the
         // same video compare against it), not only once it is resolved.
-        *self.status.lock().unwrap() = Status { phase: Phase::Resolving, rate: 1.0, video_id: video_id.clone(), ..Default::default() };
+        // The same video again (a restart after the TV took the decoder, another quality): what
+        // the page shows of it (title, channel, length, its info) stays while it resolves, not
+        // blank until it loads again.
+        let mut st = self.status.lock().unwrap();
+        let fresh = Status { phase: Phase::Resolving, rate: 1.0, video_id: video_id.clone(), ..Default::default() };
+        *st = if st.video_id == video_id {
+            let kept = std::mem::take(&mut *st);
+            Status { extras: kept.extras, channel_id: kept.channel_id, title: kept.title, author: kept.author, duration_ms: kept.duration_ms, ..fresh }
+        } else {
+            fresh
+        };
+        drop(st);
         // 2019 Realtek TVs whose jail lacks /dev/rtkmem: the video path would abort the app.
         #[cfg(not(windows))]
         if let Some(why) = crate::jail::blocks_video() {
