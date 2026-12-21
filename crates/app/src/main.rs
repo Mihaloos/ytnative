@@ -532,8 +532,12 @@ fn main() {
                         // BACK and EXIT leave the player instead: they start nothing again. Nor
                         // does a key over a screen saver: it closes the saver, whose video would
                         // lose the decoder again (the video comes back once the saver is gone).
-                        if state & 0xff != 0 && !matches!(wcode, 461 | 482 | 505) && !saver::showing() {
-                            viewer_back = true;
+                        if state & 0xff != 0 && !matches!(wcode, 461 | 482 | 505) {
+                            if saver::showing() {
+                                rig.saver_key();
+                            } else {
+                                viewer_back = true;
+                            }
                         }
                         // An arrow key puts the pointer away (D-pad mode).
                         if state & 0xff != 0 && !cursor_hidden && sym & (1 << 30) != 0 && (79..=82).contains(&(sym & 0xff)) {

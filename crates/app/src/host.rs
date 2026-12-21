@@ -521,10 +521,6 @@ const BRANDING_GROUP: usize = 3;
 const REPLACE: [i32; 4] = [i32::MIN; 4];
 /// How long after a return to the front the mini player's picture is placed a second time.
 const REPLACE_AFTER_MS: u32 = 700;
-/// How long no screen saver may show before a video it took the decoder from comes back: the TV
-/// ends a video saver as its Dolby Vision clip starts and Glasshouse starts it again about
-/// 0.2 s later (webOS 10.3); the video coming back between the two would take the decoder again.
-const SAVER_GONE_MS: u32 = 1500;
 /// How often a restarted video that should come back paused is asked again while it plays.
 const RESTART_PAUSE_AGAIN_MS: u32 = 300;
 
@@ -633,8 +629,12 @@ pub struct AppRig {
     /// decoder go for the saver showing now (`AppRig::screen_saver`).
     saver_starts: u32,
     saver_released: bool,
-    /// Since when no saver shows after one took the decoder ([`SAVER_GONE_MS`]).
+    /// That saver is gone: the video comes back as soon as the player is on top.
+    saver_back: bool,
+    /// Since when no saver shows after one took the decoder (`crate::saver::GONE_MS`).
     saver_gone_at: Option<u32>,
+    /// The first key pressed over the saver while a video waits to come back ([`AppRig::saver_key`]).
+    saver_key_at: Option<u32>,
     /// The playing video was paused because the app went behind another one, not by the viewer
     /// (`pause_for_background` sets it; a return to the front, the viewer's own pause or the
     /// window closing clear it).
@@ -786,7 +786,9 @@ impl AppRig {
             restart_pause_at: None,
             saver_starts: 0,
             saver_released: false,
+            saver_back: false,
             saver_gone_at: None,
+            saver_key_at: None,
             away_paused: false,
             replace_at: None,
             place_on_play: false,
@@ -2507,16 +2509,17 @@ impl AppRig {
     /// showed its clock on black. The video is unloaded where it is and comes back as after the
     /// TV took the decoder (`decoder_restart`, paused again) once the saver is gone (a key over the
     /// saver only closes it).
-    /// True when the saver is gone ([`SAVER_GONE_MS`] without one): the frame loop starts the
+    /// True when the saver is gone (`crate::saver::video_back`): the frame loop starts the
     /// video again now.
     pub fn screen_saver(&mut self, starts: u32, showing: bool) -> bool {
         if starts != self.saver_starts && showing {
             self.saver_starts = starts;
+            (self.saver_key_at, self.saver_back) = (None, false);
             let v = self.player_view.video_id.clone();
             if self.player_view.phase == Phase::Paused && !v.is_empty() && self.decoder_restart.is_none() {
                 crate::log(&format!("screen saver: {v} lets the decoder go at {} ms, paused", self.player_view.position_ms));
                 self.save_position();
-                self.pending_start = Some((v.clone(), self.player_view.position_ms));
+                self.restart_here(&v);
                 self.played = None;
                 (self.restart_paused, self.restart_pause_at) = (Some(v.clone()), None);
                 self.decoder_restart = Some((v, self.current_playlist.clone()));
@@ -2524,25 +2527,48 @@ impl AppRig {
                 self.saver_released = true;
             }
         }
-        if !self.saver_released {
-            return false;
-        }
-        // Started again by a key meanwhile: nothing left to do.
+        // Nothing waits, or it was started again meanwhile: nothing left to do.
         if self.decoder_restart.is_none() {
-            (self.saver_released, self.saver_gone_at) = (false, None);
+            (self.saver_released, self.saver_back, self.saver_gone_at, self.saver_key_at) = (false, false, None, None);
             return false;
         }
-        if showing {
+        // Gone already: held until the player is on top (its info page may cover it).
+        if self.saver_back {
+            return true;
+        }
+        // A decoder taken by something else waits for the viewer: a key over a saver counts.
+        if !self.saver_released && self.saver_key_at.is_none() {
+            return false;
+        }
+        let now = self.now_ms;
+        let gone_ago = if showing {
             self.saver_gone_at = None;
+            None
+        } else {
+            Some(now.wrapping_sub(*self.saver_gone_at.get_or_insert(now)))
+        };
+        if !crate::saver::video_back(gone_ago, self.saver_key_at.map(|t| now.wrapping_sub(t))) {
             return false;
         }
-        let since = *self.saver_gone_at.get_or_insert(self.now_ms);
-        if self.now_ms.wrapping_sub(since) < SAVER_GONE_MS {
-            return false;
-        }
-        (self.saver_released, self.saver_gone_at) = (false, None);
-        crate::log("screen saver: gone; the video comes back");
+        (self.saver_back, self.saver_gone_at, self.saver_key_at) = (true, None, None);
+        crate::log(if showing { "screen saver: still listed after a key; the video comes back" } else { "screen saver: gone; the video comes back" });
         true
+    }
+
+    /// A key while a screen saver shows: it closes the saver. Kept, as the TV may go on listing a
+    /// saver that is gone (`crate::saver::video_back`).
+    pub fn saver_key(&mut self) {
+        if self.decoder_restart.is_some() {
+            self.saver_key_at.get_or_insert(self.now_ms);
+        }
+    }
+
+    /// `video_id` is about to start again where it is: a video played without history stays so,
+    /// also when its player is idle meanwhile (stopped for a screen saver).
+    fn keep_private(&mut self, video_id: &str) {
+        if self.private_video.as_deref() == Some(video_id) {
+            self.pending_private = Some(video_id.to_string());
+        }
     }
 
     /// The viewer asked for a pause (`pause`) or for the video to play, by a key, a click or a
@@ -2644,17 +2670,19 @@ impl AppRig {
         self.video_now = crate::mini::FULL;
     }
 
-    /// The video in the mini player starts again (another engine, after an error or the decoder
-    /// taken back; `pending_start` says where) and stays in the window.
     /// The video of the player page starts again in that page (after the TV took its decoder):
     /// its title, info and controls stay up. A new player page in its place blanked them and
     /// loaded them all again before the picture was back.
     pub fn restart_in_page(&mut self, video_id: String, playlist: Option<String>) {
         let from = self.queue_from.unwrap_or(MachineId::Nav);
+        self.keep_private(&video_id);
         self.start_video(from, video_id, playlist);
     }
 
+    /// The video in the mini player starts again (another engine, after an error or the decoder
+    /// taken back; `pending_start` says where) and stays in the window.
     pub fn mini_restart(&mut self, video_id: String, playlist: Option<String>) {
+        self.keep_private(&video_id);
         self.stop_video();
         self.mini.ended_handled = false;
         self.start_video(MachineId::Nav, video_id, playlist);
@@ -2912,6 +2940,11 @@ impl AppRig {
 
     /// Ends the playback, its position saved.
     pub fn stop_video(&mut self) {
+        // Left while it was stopped for a screen saver: it does not come back.
+        if self.saver_released && self.decoder_restart.is_some() {
+            self.saver_released = false;
+            (self.decoder_restart, self.restart_paused, self.restart_pause_at) = (None, None, None);
+        }
         self.save_position();
         self.player.stop();
         self.restore_global_subtitles();

@@ -19,6 +19,23 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 /// a saver app that may stay listed, hidden, after it went away.
 static STARTS: AtomicU32 = AtomicU32::new(0);
 
+/// How long no saver may show before a video it took the decoder from comes back: the TV ends a
+/// video saver as its Dolby Vision clip starts and Glasshouse starts it again about 0.2 s later
+/// (webOS 10.3); the video coming back between the two would take the decoder again.
+const GONE_MS: u32 = 1500;
+/// A saver still listed this long after a key (and not started again) is taken as gone: the key
+/// closes it, but the TV may keep its app listed, hidden, and the video would never come back.
+const KEY_MS: u32 = 3000;
+
+/// Whether a video stopped for a saver comes back: `gone_ago` is how long no saver has shown
+/// (`None`: one still seems to), `key_ago` how long ago a key was pressed over it.
+pub fn video_back(gone_ago: Option<u32>, key_ago: Option<u32>) -> bool {
+    match gone_ago {
+        Some(ms) => ms >= GONE_MS,
+        None => key_ago.is_some_and(|ms| ms >= KEY_MS),
+    }
+}
+
 /// A screen saver shows (or is starting) over the app.
 pub fn showing() -> bool {
     POWER.load(Relaxed) || RUNNING.load(Relaxed)
@@ -84,6 +101,20 @@ pub fn start() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_comes_back() {
+        // Showing, no key: the saver keeps the decoder however long it takes.
+        assert!(!video_back(None, None));
+        // Gone, but maybe only between two starts; then really gone.
+        assert!(!video_back(Some(200), None));
+        assert!(video_back(Some(GONE_MS), None));
+        // Closed by a key: the usual wait once it is gone.
+        assert!(!video_back(Some(0), Some(500)));
+        // Still listed well after a key: gone all the same.
+        assert!(!video_back(None, Some(500)));
+        assert!(video_back(None, Some(KEY_MS)));
+    }
 
     #[test]
     fn answers_read() {
