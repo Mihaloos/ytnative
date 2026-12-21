@@ -14,3 +14,4 @@
 - Fixed: with a video paused, a screen saver that plays video (such as Glasshouse's) shows its video instead of a black screen; ytnative lets go of the video while it shows, and the video comes back paused where it was once the saver closes
 - Fixed: a video that comes back paused (after a screen saver, or after another app took the TV's video player) no longer plays for a moment, with sound, before it pauses
 - Fixed: a video that starts again after the TV took its decoder (a screen saver, another app) keeps its title, channel and info on screen while it loads, instead of clearing the player and loading them all again
+- Fixed: with "Original video titles" on, the "Continue watching" row keeps the original titles (it showed YouTube's translation again after the history loaded and after each video), and the titles change in small groups as they arrive instead of all at once several seconds later

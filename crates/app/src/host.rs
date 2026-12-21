@@ -512,6 +512,11 @@ struct QueueWindow {
     infinite: Option<bool>,
 }
 
+/// Card title / thumbnail lookups (`AppRig::dearrow`) running at once, and how many of one
+/// worker's cards change together.
+const BRANDING_WORKERS: usize = 4;
+const BRANDING_GROUP: usize = 3;
+
 /// No rectangle the picture is ever placed at: as `video_applied`, the next frame places it anew.
 const REPLACE: [i32; 4] = [i32::MIN; 4];
 /// How long after a return to the front the mini player's picture is placed a second time.
@@ -1824,7 +1829,14 @@ impl AppRig {
                 }
                 Work::ContinueHistory { result, .. } => match result {
                     // Home's row changes in place (its `gen`), as after playing a video.
-                    Ok(items) => self.store.set_continue_history(Some(items)),
+                    Ok(items) => {
+                        self.store.set_continue_history(Some(items));
+                        // Its videos from other devices are new cards: their titles too.
+                        let home = FeedKey::Section(Section::Home);
+                        if let Some(row) = self.store.feed(&home).filter(|f| f.continue_row).map(|f| f.shelves[0].range.clone()) {
+                            self.dearrow(addr, &home, row);
+                        }
+                    }
                     // This TV's record still fills the row.
                     Err(e) => crate::log(&format!("continue watching: history failed: {e}")),
                 },
@@ -1999,6 +2011,13 @@ impl AppRig {
                 }
                 Work::Branding(list) => {
                     for (vid, title, thumb) in list {
+                        if let Some(t) = &title {
+                            // Kept for the run; a long one starts the list again.
+                            if self.store.card_titles.len() >= 4000 {
+                                self.store.card_titles.clear();
+                            }
+                            self.store.card_titles.insert(vid.clone(), t.clone());
+                        }
                         for f in self.store.feeds.values_mut() {
                             for c in f.cards.iter_mut().filter(|c| c.video_id() == Some(vid.as_str())) {
                                 if let Some(t) = &title {
@@ -2148,7 +2167,8 @@ impl AppRig {
         }
     }
 
-    /// DeArrow: replace clickbait titles / thumbnails of newly loaded cards (when enabled).
+    /// DeArrow / "Original video titles": replace the titles / thumbnails of newly loaded cards
+    /// (when enabled), [`BRANDING_WORKERS`] lookups at a time.
     fn dearrow(&mut self, addr: Addr, key: &FeedKey, range: std::ops::Range<usize>) {
         use yt_core::ext::dearrow::FallbackFrame;
         let s = &self.store.settings;
@@ -2169,21 +2189,38 @@ impl AppRig {
         }
         let done = self.done.clone();
         let _ = plx_base::task::spawn("dearrow", move || {
-            let mut out = Vec::new();
-            for id in ids {
-                let b = if titles || thumbs { crate::player::ext().branding(&id).ok().flatten() } else { None };
+            let look_up = |id: &String| {
+                let b = if titles || thumbs { crate::player::ext().branding(id).ok().flatten() } else { None };
                 let title = if titles { b.as_ref().and_then(|b| b.title()) } else { None };
-                let title = title.or_else(|| if original { crate::player::ext().original_title(&id).ok().flatten() } else { None });
+                let title = title.or_else(|| if original { crate::player::ext().original_title(id).ok().flatten() } else { None });
                 // No crowd thumbnail: YouTube's frame, if one is chosen.
-                let thumb = if thumbs { b.as_ref().and_then(|b| b.thumbnail_url(&id)).or_else(|| (fallback != FallbackFrame::Default).then(|| fallback.url(&id))) } else { None };
-                if title.is_some() || thumb.is_some() {
-                    out.push((id, title, thumb));
+                let thumb = if thumbs { b.as_ref().and_then(|b| b.thumbnail_url(id)).or_else(|| (fallback != FallbackFrame::Default).then(|| fallback.url(id))) } else { None };
+                (title.is_some() || thumb.is_some()).then(|| (id.clone(), title, thumb))
+            };
+            // A few lookups at a time, each card's title shown as its group is done: one after
+            // the other, a Home of 40 cards changed its titles all at once several seconds late.
+            let send = |out: Vec<(String, Option<String>, Option<String>)>| {
+                if !out.is_empty() {
+                    done.lock().unwrap().push((addr, Work::Branding(out)));
+                    plx_machine::present::wake_from_worker();
                 }
-            }
-            if !out.is_empty() {
-                done.lock().unwrap().push((addr, Work::Branding(out)));
-                plx_machine::present::wake_from_worker();
-            }
+            };
+            let per = ids.len().div_ceil(BRANDING_WORKERS);
+            let (look_up, send) = (&look_up, &send);
+            let run = move |part: &[String]| {
+                for group in part.chunks(BRANDING_GROUP) {
+                    send(group.iter().filter_map(look_up).collect());
+                }
+            };
+            std::thread::scope(|sc| {
+                for part in ids.chunks(per) {
+                    // No thread from the OS: this part on this one.
+                    if let Err(e) = std::thread::Builder::new().name("dearrow-part".into()).spawn_scoped(sc, move || run(part)) {
+                        crate::log(&format!("dearrow: no thread ({e}); looking up in turn"));
+                        run(part);
+                    }
+                }
+            });
         });
     }
 

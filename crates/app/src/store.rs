@@ -414,6 +414,10 @@ pub struct Store {
     /// The videos played here since `continue_history` was read, most recent first: they go
     /// first in "Continue watching", with this TV's progress.
     played_since_history: Vec<String>,
+    /// Titles put on cards in place of YouTube's ("Original video titles", DeArrow), per video:
+    /// "Continue watching", built again after the history is read and after each video, keeps
+    /// them (its fresh cards would otherwise show YouTube's translation again).
+    pub card_titles: HashMap<String, String>,
     /// Filters of the last search (the filters panel edits these).
     pub search_filters: yt_core::search_filters::Filters,
     pub comments: HashMap<String, Comments>,
@@ -865,7 +869,8 @@ impl Store {
                     self.next_elem
                 }
             };
-            fresh.push(Card { elem, title: it.title.clone(), detail: card_detail(&it), thumb: card_thumb(&self.settings, &it), item: it });
+            let replaced = (self.settings.original_titles || self.settings.dearrow_titles).then(|| self.card_titles.get(&it.id).cloned()).flatten();
+            fresh.push(Card { elem, title: replaced.unwrap_or_else(|| it.title.clone()), detail: card_detail(&it), thumb: card_thumb(&self.settings, &it), item: it });
         }
         let f = self.feeds.get_mut(&home).unwrap();
         if !f.continue_row && fresh.is_empty() {
@@ -1339,6 +1344,29 @@ mod tests {
         // Signed out / another account: this TV's record only.
         st.set_continue_history(None);
         assert_eq!(ids(&st, 0), ["both", "tv"]);
+    }
+
+    #[test]
+    fn continue_row_keeps_original_titles() {
+        let mut s = Settings::default();
+        s.continue_watching_home = true;
+        s.original_titles = true;
+        let mut st = Store::new(s);
+        let home = FeedKey::Section(Section::Home);
+        st.resume.remember_video(&Item { title: "I'm spending a day with…".into(), ..video("x", None) });
+        st.resume.set_position("x", 100, 1000);
+        st.apply(&home, home_page(), false);
+        // The original title came back for its card (`Work::Branding`).
+        st.card_titles.insert("x".into(), "Freiwillig anschaffen?".into());
+        st.feeds.get_mut(&home).unwrap().cards[0].title = "Freiwillig anschaffen?".into();
+        // The row is built again (history read, a video played): the card keeps it.
+        st.set_continue_history(Some(vec![Item { title: "I'm spending a day with…".into(), ..video("x", Some(10)) }]));
+        assert_eq!(ids(&st, 0), ["x"]);
+        assert_eq!(st.cards(&home)[0].title, "Freiwillig anschaffen?");
+        // Setting off: YouTube's title again.
+        st.settings.original_titles = false;
+        st.refresh_local_progress(None);
+        assert_eq!(st.cards(&home)[0].title, "I'm spending a day with…");
     }
 
     #[test]
