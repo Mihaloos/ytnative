@@ -2459,6 +2459,12 @@ impl AppRig {
         }
     }
 
+    /// `video_id` was stopped for a screen saver and waits for it to go ([`Self::screen_saver`]):
+    /// its idle player is not a video the viewer left.
+    pub fn saver_holds(&self, video_id: &str) -> bool {
+        self.saver_released && self.player_view.video_id == video_id
+    }
+
     /// The TV's screen saver (`crate::saver`), each frame. A saver that starts over a paused
     /// video gets the decoder: a paused pipeline keeps it, and a saver playing video (Glasshouse's)
     /// showed its clock on black. The video is unloaded where it is and comes back as after the
