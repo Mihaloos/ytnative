@@ -32,3 +32,4 @@
 - Fixed: the seek preview of a vertical video is no longer stretched; a time in a comment only jumps when its own video is playing; blocked channels no longer show in the TV's Home row
 - Fixed: thumbnails that failed to load are tried again, the Library's YouTube playlists too, and signing in survives a short network failure
 - Fixed: the log (and so the problem report) no longer contains what you searched for or said to the voice search
+- Changed: in the player, CH+ goes to the next video and CH- to the previous one, as in SmartTube (they were the other way round); set to seek, speed or chapter, CH+ goes forward or faster

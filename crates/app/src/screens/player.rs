@@ -1309,12 +1309,13 @@ impl Machine<YtHost> for PlayerScreen {
                         self.seek(1, cx, fx);
                         Handled::Yes
                     }
+                    // CH+ goes on (the next video, faster), as in SmartTube.
                     (_, WCODE_CH_UP) => {
-                        self.key_pair(cx.views.store.settings.channel_keys, -1, cx, fx);
+                        self.key_pair(cx.views.store.settings.channel_keys, 1, cx, fx);
                         Handled::Yes
                     }
                     (_, WCODE_CH_DOWN) => {
-                        self.key_pair(cx.views.store.settings.channel_keys, 1, cx, fx);
+                        self.key_pair(cx.views.store.settings.channel_keys, -1, cx, fx);
                         Handled::Yes
                     }
                     (Key::Up, _) | (Key::Down, _) if cx.views.store.play_queue.as_ref().is_some_and(|q| q.shorts && q.contains(&self.video_id)) => {
