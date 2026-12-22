@@ -521,6 +521,9 @@ impl Player {
                 prepare_tv_reserve(h.video_id.clone(), h.gen, self.gen.clone(), reserve.clone(), started, delay);
             }
             let (sess, vid, status) = (h.session.clone(), h.video_id.clone(), self.status.clone());
+            // Still this playback: a refresh may take long, and another video start meanwhile.
+            let (gen, my_gen) = (self.gen.clone(), h.gen);
+            let mine = move || gen.load(std::sync::atomic::Ordering::SeqCst) == my_gen;
             let refresh = crate::feed::source::refresher(move || {
                 let at = started.elapsed().as_millis();
                 // Still being prepared: waited for (a second resolve beside it would be slower).
@@ -533,7 +536,13 @@ impl Player {
                     return Some(*r);
                 }
                 crate::log(&format!("player: {vid}: stream URL refused at {at} ms; resolving again through the TV client"));
-                status.lock().unwrap().switching_source = true;
+                {
+                    let mut s = status.lock().unwrap();
+                    if !mine() {
+                        return None;
+                    }
+                    s.switching_source = true;
+                }
                 plx_machine::present::wake_from_worker();
                 let fresh = yt_core::session::Session::new().and_then(|mut s| {
                     let r = s.resolve_tv(&vid).or_else(|e| {
@@ -542,7 +551,13 @@ impl Player {
                     });
                     r.map(|r| (s, r))
                 });
-                status.lock().unwrap().switching_source = false;
+                {
+                    let mut s = status.lock().unwrap();
+                    if !mine() {
+                        return None;
+                    }
+                    s.switching_source = false;
+                }
                 match fresh {
                     Ok((s, r)) => {
                         *sess.lock().unwrap() = Some(s);
@@ -862,7 +877,7 @@ fn run(
         s.author = resolved.author.clone();
         s.duration_ms = resolved.length_secs * 1000;
         s.paid_promotion = resolved.raw.get("paidContentOverlay").is_some();
-        s.age_restricted = Some(resolved.age_restricted);
+        s.age_restricted = resolved.age_restricted;
         // The track engine A's manifest plays (a dubbed track has a loudness of its own); a live
         // stream plays YouTube's HLS renditions, which the player response's figure describes.
         let audio = if resolved.is_live { None } else { resolved.manifest_audio(&prefs) };
@@ -1011,7 +1026,13 @@ fn run(
         // A seek sent right after play is answered "No Error" and ignored (the C3 started a
         // resumed video from 0:00): wait until the pipeline plays, then seek, and once more if
         // the position did not move there.
-        status.lock().unwrap().start_seek = Some((ms, std::time::Instant::now() + std::time::Duration::from_secs(25)));
+        {
+            let mut s = status.lock().unwrap();
+            if !live() {
+                return Ok(false); // the status is the next video's by now
+            }
+            s.start_seek = Some((ms, std::time::Instant::now() + std::time::Duration::from_secs(25)));
+        }
         let seek = |why: &str| {
             let r = luna.call("luna://com.webos.media/seek", &format!(r#"{{"mediaId":{},"position":{ms}}}"#, json_str(&mid)));
             crate::log(&format!("player: start at {ms} ms ({why}) -> {r}"));
@@ -1119,6 +1140,10 @@ fn track_history(video_id: &str, session: &Mutex<Option<yt_core::session::Sessio
         }
     };
     let pos = |s: &Status| s.position_ms as f64 / 1000.0;
+    // The reports are for the account the video was started with: another one signed in since
+    // gets none of them.
+    let account = || yt_core::accounts::current().ok().flatten().map(|a| a.id);
+    let mine = account();
     // Nothing is reported for a video that never plays (left while loading, or failing on
     // engine B after the handoff): the history entry is made once it does.
     loop {
@@ -1138,25 +1163,43 @@ fn track_history(video_id: &str, session: &Mutex<Option<yt_core::session::Sessio
         crate::log(&format!("history: start ping failed: {e:#}"));
     }
     let mut last = start;
+    // Its end was reported; a seek back or a replay in place goes on from there.
+    let mut ended = false;
     loop {
         let wait = t.next_flush_secs().max(5);
         for _ in 0..wait {
             std::thread::sleep(std::time::Duration::from_secs(1));
             let s = status.lock().unwrap();
             let current = gen.load(std::sync::atomic::Ordering::SeqCst) == my_gen && s.video_id == video_id;
-            if !current || matches!(s.phase, Phase::Idle | Phase::Failed(_) | Phase::Ended) {
-                let end = if current { pos(&s) } else { last };
+            let over = !current || matches!(s.phase, Phase::Idle | Phase::Failed(_));
+            if over || s.phase == Phase::Ended {
+                // (An idle or failed player's position is no longer the video's.)
+                let end = if s.phase == Phase::Ended && current { pos(&s) } else { last };
                 drop(s);
-                let _ = crate::host::with_session(session, |se| se.report_end(&mut t, end));
-                return;
+                if !ended && account() == mine {
+                    let _ = crate::host::with_session(session, |se| se.report_end(&mut t, end));
+                }
+                if over {
+                    return;
+                }
+                ended = true;
+                last = end;
+                continue;
             }
             let now = pos(&s);
+            if ended {
+                drop(s);
+                ended = false;
+                last = now;
+                t.seeked(now);
+                continue;
+            }
             let rate = s.rate.max(1.0) as f64;
             drop(s);
             // A seek or a skip (a jump the second's playback cannot explain): what was watched up
             // to it is reported, and the watch time goes on from where it landed, so the skipped
             // part is not counted as watched.
-            if now > last + 2.0 * rate + 2.0 || now + 2.0 < last {
+            if (now > last + 2.0 * rate + 2.0 || now + 2.0 < last) && account() == mine {
                 let _ = crate::host::with_session(session, |se| {
                     let r = se.report_progress(&mut t, last, true);
                     se.report_seek(&mut t, now);
@@ -1164,6 +1207,12 @@ fn track_history(video_id: &str, session: &Mutex<Option<yt_core::session::Sessio
                 });
             }
             last = now;
+        }
+        if ended {
+            continue;
+        }
+        if account() != mine {
+            return;
         }
         let playing = status.lock().unwrap().phase == Phase::Playing;
         if let Err(e) = crate::host::with_session(session, |s| s.report_progress(&mut t, last, playing)) {
@@ -1192,6 +1241,18 @@ pub(crate) fn load_extras(video_id: &str, session: &Mutex<Option<yt_core::sessio
             if ex.cues.is_empty() {
                 ex.cues = s.extras.cues.clone();
                 ex.caption_label = s.extras.caption_label.clone();
+            }
+            // What the video's info already had stays until its new answer is here (the same
+            // video started again: another quality, the decoder taken back).
+            let old = &s.extras;
+            ex.watch = ex.watch.or_else(|| old.watch.clone());
+            ex.votes = ex.votes.or_else(|| old.votes.clone());
+            ex.in_playlist = ex.in_playlist.or(old.in_playlist);
+            if ex.levels.is_empty() {
+                ex.levels = old.levels.clone();
+            }
+            if ex.segments.is_empty() && prefs.sponsorblock {
+                ex.segments = old.segments.clone();
             }
             s.extras = Arc::new(ex);
         }
@@ -1305,12 +1366,9 @@ pub(crate) fn load_captions(video_id: &str, session: &Mutex<Option<yt_core::sess
 /// The languages a video has subtitles in, for the player's subtitle list: (the value the
 /// subtitle language setting takes, the name of the track that [`pick_track`] loads for it), in
 /// YouTube's order, each language once. The setting's value is the track's language when the
-/// language list has it ("pt-BR"), else its base ("de-DE" -> "de").
+/// language list has it ("zh-Hant"), else its base ("de-DE" -> "de").
 pub fn subtitle_languages(tracks: &[yt_core::streams::CaptionTrack]) -> Vec<(String, String)> {
-    let code = |l: &str| {
-        let known = |c: &str| crate::i18n::LANGUAGES.iter().find(|(k, _)| k.eq_ignore_ascii_case(c)).map(|(k, _)| k.to_string());
-        known(l).or_else(|| known(l.split(['-', '_']).next().unwrap_or(l))).unwrap_or_else(|| l.split(['-', '_']).next().unwrap_or(l).to_ascii_lowercase())
-    };
+    let code = crate::i18n::known_language;
     let mut out: Vec<(String, String)> = Vec::new();
     for t in tracks {
         let c = code(&t.language);
@@ -1329,13 +1387,16 @@ pub fn subtitle_languages(tracks: &[yt_core::streams::CaptionTrack]) -> Vec<(Str
 /// translation of the best available track. A translation is never made from an auto-dub's
 /// transcript (it would translate the dub, not what was said).
 fn pick_track(tracks: &[yt_core::streams::CaptionTrack], lang: &str, translate: bool) -> Option<(yt_core::streams::CaptionTrack, Option<String>)> {
-    let base = |l: &str| l.split('-').next().unwrap_or(l).to_ascii_lowercase();
-    let want = base(lang);
-    if let Some(t) = tracks.iter().find(|t| !t.auto && base(&t.language) == want) {
-        return Some((t.clone(), None));
-    }
-    if let Some(t) = tracks.iter().find(|t| !t.dub && base(&t.language) == want).or_else(|| tracks.iter().find(|t| base(&t.language) == want)) {
-        return Some((t.clone(), None));
+    // The language itself first (traditional Chinese is not simplified), then its base's.
+    let known = crate::i18n::known_language;
+    let base = |l: &str| known(l).split('-').next().unwrap_or(l).to_string();
+    for code in [&known as &dyn Fn(&str) -> String, &base] {
+        let want = code(lang);
+        let is = |t: &&yt_core::streams::CaptionTrack| code(&t.language) == want;
+        let found = tracks.iter().filter(is).find(|t| !t.auto).or_else(|| tracks.iter().filter(is).find(|t| !t.dub)).or_else(|| tracks.iter().find(is));
+        if let Some(t) = found {
+            return Some((t.clone(), None));
+        }
     }
     if translate {
         let source = tracks
@@ -1365,6 +1426,16 @@ mod pick_track_tests {
         let tracks = [track("de-DE", true, true), track("en", true, false)];
         let (t, tr) = pick_track(&tracks, "hu", true).unwrap();
         assert_eq!((t.language.as_str(), tr.as_deref()), ("en", Some("hu")));
+    }
+
+    #[test]
+    fn a_language_is_found_under_its_other_code() {
+        let tracks = [track("zh-Hans", false, false), track("zh-TW", false, false), track("iw", false, false)];
+        for (want, got) in [("zh-Hant", "zh-TW"), ("zh-Hans", "zh-Hans"), ("he", "iw")] {
+            assert_eq!(pick_track(&tracks, want, false).unwrap().0.language, got);
+        }
+        // Only the other script: better than none.
+        assert_eq!(pick_track(&tracks[..1], "zh-Hant", false).unwrap().0.language, "zh-Hans");
     }
 
     #[test]

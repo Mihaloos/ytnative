@@ -189,7 +189,10 @@ impl Pipe {
         }
         crate::log(&format!("feed: Load returned after {} ms", t0.elapsed().as_millis()));
         while !(ev.load_completed.load(Relaxed) || sys::is_load_completed()) {
-            if let Some((num, s)) = ev.error.lock().unwrap().clone() {
+            // Not in the `if let` itself: its lock would be held through the teardown, whose late
+            // error callback waits for that lock while the teardown waits for the callback.
+            let refused = ev.error.lock().unwrap().clone();
+            if let Some((num, s)) = refused {
                 let p = Pipe { epoch, ev: ev.clone() };
                 p.close(sh);
                 return Err(format!("The TV's video player refused this video: error {num} {}", s.chars().take(120).collect::<String>()));
@@ -331,7 +334,7 @@ fn num(v: &Value) -> f64 {
 
 pub fn run(sh: Arc<Shared>, mut plan: Plan) {
     let ctl = Arc::new(SourceCtl::default());
-    let edge = Arc::new(AtomicI64::new(0));
+    let edge = Arc::new(source::LiveEdge::default());
     let mut start_ns = plan.start_ms as i64 * 1_000_000;
     if matches!(plan.transport, Transport::Live | Transport::Recording) {
         // Start a little behind the newest segment, on the stream's own timeline. The head request
@@ -372,8 +375,8 @@ pub fn run(sh: Arc<Shared>, mut plan: Plan) {
                 crate::log(&format!("feed: an ended live stream, played from its {} s of segments", plan.duration_ms / 1000));
             }
             Some(Ok((_, head_ns))) => {
-                edge.store(head_ns, Relaxed);
-                start_ns = (head_ns - source::LIVE_DELAY_NS).max(0);
+                edge.bump(head_ns);
+                start_ns = crate::feed_rules::live_start(start_ns, head_ns, source::LIVE_DELAY_NS);
             }
             Some(Err(e)) => return fail(&sh, format!("live: {e:#}")),
             None => return fail(&sh, "live: the head request ended without an answer".into()),
@@ -381,7 +384,7 @@ pub fn run(sh: Arc<Shared>, mut plan: Plan) {
         if matches!(plan.transport, Transport::Live) {
             let mut s = sh.status.lock().unwrap();
             s.live = true;
-            s.live_edge_ms = (edge.load(Relaxed) / 1_000_000) as u64;
+            s.live_edge_ms = (edge.now() / 1_000_000) as u64;
             s.position_ms = (start_ns / 1_000_000) as u64;
             s.duration_ms = 0;
         }
@@ -400,7 +403,7 @@ pub fn run(sh: Arc<Shared>, mut plan: Plan) {
     }
 }
 
-fn spawn_fetchers(plan: &Plan, video: &Arc<Lane>, audio: &Arc<Lane>, ctl: &Arc<SourceCtl>, edge: &Arc<AtomicI64>) {
+fn spawn_fetchers(plan: &Plan, video: &Arc<Lane>, audio: &Arc<Lane>, ctl: &Arc<SourceCtl>, edge: &Arc<source::LiveEdge>) {
     // A fetcher that panics would otherwise leave its lane silent and the engine waiting for
     // media forever: the panic is turned into a lane error, which ends the session as a failure.
     let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
@@ -430,7 +433,7 @@ fn spawn_fetchers(plan: &Plan, video: &Arc<Lane>, audio: &Arc<Lane>, ctl: &Arc<S
             let (f, ua, l, c, e) = (plan.video_fmt.clone(), plan.user_agent.clone(), video.clone(), ctl.clone(), edge.clone());
             spawn("feed-lv", Box::new(move || source::run_live(f, ua, l, c, Kind::Video, e, rec)));
             if let Some(af) = plan.audio_fmt.clone() {
-                let (ua, l, c, e) = (plan.user_agent.clone(), audio.clone(), ctl.clone(), Arc::new(AtomicI64::new(0)));
+                let (ua, l, c, e) = (plan.user_agent.clone(), audio.clone(), ctl.clone(), Arc::new(source::LiveEdge::default()));
                 spawn("feed-la", Box::new(move || source::run_live(af, ua, l, c, Kind::Audio, e, rec)));
             }
         }
@@ -444,7 +447,7 @@ fn spawn_fetchers(plan: &Plan, video: &Arc<Lane>, audio: &Arc<Lane>, ctl: &Arc<S
     }
 }
 
-fn session(sh: &Arc<Shared>, plan: &Plan, ctl: &SourceCtl, video: &Lane, audio: &Lane, has_audio: bool, edge: &AtomicI64) -> Result<(), String> {
+fn session(sh: &Arc<Shared>, plan: &Plan, ctl: &SourceCtl, video: &Lane, audio: &Lane, has_audio: bool, edge: &source::LiveEdge) -> Result<(), String> {
     let live = matches!(plan.transport, Transport::Live);
     // ---- wait for the tracks and the first keyframe ----
     let t0 = Instant::now();
@@ -643,7 +646,7 @@ fn session(sh: &Arc<Shared>, plan: &Plan, ctl: &SourceCtl, video: &Lane, audio: 
         if let Some(ms) = seek_to {
             let t = if live {
                 // Anywhere in the DVR window, but not past what is published.
-                (ms as i64 * 1_000_000).clamp(0, (edge.load(Relaxed) - source::LIVE_DELAY_NS).max(0))
+                (ms as i64 * 1_000_000).clamp(0, (edge.now() - source::LIVE_DELAY_NS).max(0))
             } else {
                 (ms as i64 * 1_000_000).clamp(0, (duration_ns - 1_000_000_000).max(0))
             };
@@ -819,7 +822,7 @@ fn session(sh: &Arc<Shared>, plan: &Plan, ctl: &SourceCtl, video: &Lane, audio: 
             st.details.buffered_ms = buffered;
             st.details.speed_bps = ctl.speed();
             if live {
-                st.live_edge_ms = (edge.load(Relaxed) / 1_000_000) as u64;
+                st.live_edge_ms = (edge.now() / 1_000_000) as u64;
             }
             let ms = (content.max(0) / 1_000_000) as u64;
             let before = st.position_ms;
@@ -870,6 +873,13 @@ fn session(sh: &Arc<Shared>, plan: &Plan, ctl: &SourceCtl, video: &Lane, audio: 
             _ => 0,
         };
         let v_all_fed = video.drained() && vf.pending.is_none();
+        // A live segment did not arrive within its request's whole time: too much for this
+        // connection (one endless rebuffering never becomes the second within a minute).
+        if ctl.body_timed_out.swap(false, Relaxed) && rebuffering.is_some() {
+            crate::log("feed: a live segment timed out while rebuffering: asking for a lower quality");
+            sh.status.lock().unwrap().too_slow = true;
+            wake();
+        }
         if let Some(since) = rebuffering {
             // Fed on while paused; playback resumes with enough at hand.
             vlimit = vlimit.max(pres.max(base) + crate::feed_rules::REBUFFER_TARGET_NS + 1_000_000_000);
@@ -935,7 +945,11 @@ fn session(sh: &Arc<Shared>, plan: &Plan, ctl: &SourceCtl, video: &Lane, audio: 
         let na = if has_audio {
             let astarved = priming || est.is_some_and(|p| af.fed_max.map_or(true, |m| m - p < 250_000_000));
             let delay = crate::settings::AUDIO_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed) as i64 * 1_000_000;
-            match feed_lane(audio, &mut af, 2, shift, delay, floor, vlimit + AUDIO_SLACK_NS + delay.max(0), astarved) {
+            // The picture is fed to its end and stands on its last frame: the audio that runs on past
+            // it no longer waits for it (the video never ended otherwise); the pipeline's own
+            // buffer is the limit.
+            let limit = if video.drained() && vf.pending.is_none() { i64::MAX } else { vlimit + AUDIO_SLACK_NS + delay.max(0) };
+            match feed_lane(audio, &mut af, 2, shift, delay, floor, limit, astarved) {
                 Ok(n) => n,
                 Err(e) => break Err(e),
             }
@@ -954,6 +968,7 @@ fn session(sh: &Arc<Shared>, plan: &Plan, ctl: &SourceCtl, video: &Lane, audio: 
             audio_ns: abuf,
             any_video: vf.fed_max.is_some(),
             any_audio: af.fed_max.is_some(),
+            audio_done: has_audio && a_done,
             all_fed: v_done && a_done,
             pipeline_full: vf.full,
             waited: prime_since.elapsed(),

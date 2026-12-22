@@ -79,6 +79,8 @@ struct Inner {
     stop: Arc<AtomicBool>,
     /// Set to force a fresh bind (after a new pairing code, like SmartTube does).
     rebind: AtomicBool,
+    /// The phones connected now (their ids): a fresh bind would cut them off.
+    remotes: Mutex<std::collections::HashSet<String>>,
     state: Mutex<State>,
 }
 
@@ -99,6 +101,20 @@ impl std::fmt::Display for HttpStatus {
     }
 }
 impl std::error::Error for HttpStatus {}
+
+/// Keeps `remotes` (the ids of the phones connected) in line with a command.
+fn track_remotes(remotes: &mut std::collections::HashSet<String>, c: &Command) {
+    match c {
+        Command::LoungeStatus { devices, .. } => *remotes = devices.iter().filter(|d| d.is_remote()).map(|d| d.id.clone()).collect(),
+        Command::RemoteConnected(d) => {
+            remotes.insert(d.id.clone());
+        }
+        Command::RemoteDisconnected(d) => {
+            remotes.remove(&d.id);
+        }
+        _ => {}
+    }
+}
 
 /// Channel session ids and counters.
 #[derive(Debug, Clone)]
@@ -139,6 +155,7 @@ impl LoungeScreen {
                 name: device_name.to_string(),
                 stop: Arc::new(AtomicBool::new(false)),
                 rebind: AtomicBool::new(false),
+                remotes: Default::default(),
                 state: Mutex::new(State { p, code: None }),
             }),
         })
@@ -199,7 +216,10 @@ impl LoungeScreen {
         let formatted = format_code(&code);
         self.inner.state.lock().unwrap().code = Some((formatted.clone(), Instant::now()));
         // SmartTube restarts its session after fetching a code so the new pairing is picked up.
-        self.inner.rebind.store(true, Ordering::SeqCst);
+        // Not while a phone is connected: the restart, every few minutes, cut it off.
+        if self.inner.remotes.lock().unwrap().is_empty() {
+            self.inner.rebind.store(true, Ordering::SeqCst);
+        }
         Ok(formatted)
     }
 
@@ -287,6 +307,14 @@ impl LoungeScreen {
                     self.on_http_error(&e);
                     if let Some(HttpStatus(400 | 404 | 401 | 403 | 410)) = e.downcast_ref::<HttpStatus>() {
                         self.inner.rebind.store(true, Ordering::SeqCst);
+                    } else {
+                        // A dropped connection: sent again (a lost "paused" would leave the phone
+                        // showing the video as playing).
+                        let mut again = batch;
+                        again.append(&mut pending);
+                        let n = again.len();
+                        pending = again.split_off(n.saturating_sub(32));
+                        self.sleep(Duration::from_secs(2));
                     }
                 }
             }
@@ -320,6 +348,7 @@ impl LoungeScreen {
                 sess.aid = m.index;
                 if let Some(c) = Command::from_message(m) {
                     ctx.lock().unwrap().update(&c);
+                    track_remotes(&mut self.inner.remotes.lock().unwrap(), &c);
                     if tx.send(c).is_err() {
                         return false;
                     }

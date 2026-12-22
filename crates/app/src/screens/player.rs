@@ -248,6 +248,7 @@ impl PlayerScreen {
                     Some(w.chapters[at.saturating_sub(1)].start_ms)
                 };
                 if let Some(to) = to {
+                    self.drop_seek_target();
                     fx.push(Fx::App(YtFx::SeekTo(to)));
                     self.preview_until = cx.views.now_ms + 1500;
                     self.show_hud(cx, fx);
@@ -448,30 +449,67 @@ pub(crate) fn end_of_video(store: &crate::store::Store, player: &crate::host::Pl
     end_action(store, player, current, s.playback_mode, loop_short, now_ms)
 }
 
+/// Next, pressed during `current` (the player's button or a phone's): "Play next" first; in a
+/// playlist, its next video as the playback mode orders it (the modes that stop or repeat after a
+/// video still move on); else YouTube's up-next video. `Stay`: none of them has one.
+pub(crate) fn next_action(store: &crate::store::Store, player: &crate::host::PlayerView, current: &str, now_ms: u32) -> crate::next_up::EndAction {
+    use crate::next_up::EndAction;
+    if let Some(v) = queued_next(store, current) {
+        return EndAction::Queued(v);
+    }
+    if in_a_list(store, current) {
+        let mode = match store.settings.playback_mode {
+            PlaybackMode::RepeatOne | PlaybackMode::PauseEach | PlaybackMode::CloseEach => PlaybackMode::PlayNext,
+            m => m,
+        };
+        return end_action(store, player, current, mode, false, now_ms);
+    }
+    next_video(player, current).map_or(EndAction::Stay, |(v, pl)| EndAction::Go(v, pl))
+}
+
+/// Previous, pressed during `current` (the player's button or a phone's), as (video, playlist):
+/// see [`PlayerScreen::prev`].
+pub(crate) fn previous_video(store: &crate::store::Store, player: &crate::host::PlayerView, current: &str) -> Option<(String, Option<String>)> {
+    if let Some(q) = list_of(store, current) {
+        let mode = store.settings.playback_mode;
+        let dir = if mode == PlaybackMode::Reverse { 1 } else { -1 };
+        return q.step(current, dir, mode == PlaybackMode::ListRepeat && q.complete()).map(|v| (v.clone(), q.playlist_id.clone()));
+    }
+    if let Some(pl) = player.extras.watch.as_ref().and_then(|w| w.playlist.as_ref()) {
+        if let Some(i) = pl.items.iter().position(|it| it.id == current).filter(|i| *i > 0) {
+            PLAYED.with(|h| {
+                let mut h = h.borrow_mut();
+                if h.last().is_some_and(|v| v == current) {
+                    h.pop();
+                }
+            });
+            return Some((pl.items[i - 1].id.clone(), Some(pl.id.clone())));
+        }
+    }
+    let before = PLAYED.with(|h| {
+        let mut h = h.borrow_mut();
+        if h.len() >= 2 && h.last().is_some_and(|v| v == current) {
+            h.pop();
+            h.last().cloned()
+        } else {
+            None
+        }
+    });
+    if let Some(v) = before {
+        return Some((v, None));
+    }
+    let q = store.play_queue.as_ref().filter(|q| q.contains(current))?;
+    q.step(current, -1, false).map(|v| (v.clone(), q.playlist_id.clone()))
+}
+
 impl PlayerScreen {
     /// Next: in a playlist, its next video as the playback mode orders it; else YouTube's up-next
     /// video, else the next one in the opened list.
     fn next(&mut self, cx: &Cx<'_, YtHost>, fx: &mut Effects<'_, YtHost>) {
-        if let Some(v) = queued_next(cx, &self.video_id) {
-            fx.push(Fx::App(YtFx::QueueResume(self.video_id.clone())));
-            go_to(v, None, fx);
-            return;
-        }
-        if playing_list(cx, &self.video_id).is_some() || resuming(cx, &self.video_id) {
-            // The modes that stop or repeat after a video still move on with Next.
-            let mode = match cx.views.store.settings.playback_mode {
-                PlaybackMode::RepeatOne | PlaybackMode::PauseEach | PlaybackMode::CloseEach => PlaybackMode::PlayNext,
-                m => m,
-            };
-            match self.decide(cx, mode, false) {
-                crate::next_up::EndAction::Stay => fx.push(Fx::App(YtFx::Toast("This is the last video".into()))),
-                a => self.carry_out(a, fx),
-            }
-            return;
-        }
-        match next_video(cx, &self.video_id, false) {
-            Some((v, pl)) => go_to(v, pl, fx),
-            None => self.step_queue(1, cx, fx),
+        match next_action(cx.views.store, cx.views.player, &self.video_id, cx.views.now_ms) {
+            crate::next_up::EndAction::Stay if in_a_list(cx.views.store, &self.video_id) => fx.push(Fx::App(YtFx::Toast("This is the last video".into()))),
+            crate::next_up::EndAction::Stay => self.step_queue(1, cx, fx),
+            a => self.carry_out(a, fx),
         }
     }
 
@@ -479,49 +517,15 @@ impl PlayerScreen {
     /// order; Reverse, the next one in the list); else the watch page's playlist's previous video,
     /// else the one played before this, else the previous one in the opened list.
     fn prev(&mut self, cx: &Cx<'_, YtHost>, fx: &mut Effects<'_, YtHost>) {
-        if let Some(q) = playing_list(cx, &self.video_id) {
-            let mode = cx.views.store.settings.playback_mode;
-            let dir = if mode == PlaybackMode::Reverse { 1 } else { -1 };
-            match q.step(&self.video_id, dir, mode == PlaybackMode::ListRepeat && q.complete()) {
-                Some(v) => go_to(v.clone(), q.playlist_id.clone(), fx),
-                None => fx.push(Fx::App(YtFx::Toast("This is the first video".into()))),
-            }
-            return;
-        }
-        if let Some(pl) = cx.views.player.extras.watch.as_ref().and_then(|w| w.playlist.as_ref()) {
-            if let Some(i) = pl.items.iter().position(|it| it.id == self.video_id).filter(|i| *i > 0) {
-                let video_id = pl.items[i - 1].id.clone();
-                PLAYED.with(|h| {
-                    let mut h = h.borrow_mut();
-                    if h.last() == Some(&self.video_id) {
-                        h.pop();
-                    }
-                });
-                go_to(video_id, Some(pl.id.clone()), fx);
-                return;
-            }
-        }
-        let before = PLAYED.with(|h| {
-            let mut h = h.borrow_mut();
-            if h.len() >= 2 && h.last() == Some(&self.video_id) {
-                h.pop();
-                h.last().cloned()
-            } else {
-                None
-            }
-        });
-        match before {
-            Some(video_id) => go_to(video_id, None, fx),
+        match previous_video(cx.views.store, cx.views.player, &self.video_id) {
+            Some((v, pl)) => go_to(v, pl, fx),
+            None if playing_list(cx, &self.video_id).is_some() => fx.push(Fx::App(YtFx::Toast("This is the first video".into()))),
+            // Says why there is none.
             None => self.step_queue(-1, cx, fx),
         }
     }
 
-    /// What follows this video in playback mode `mode` (`next_up`).
-    fn decide(&self, cx: &Cx<'_, YtHost>, mode: PlaybackMode, loop_short: bool) -> crate::next_up::EndAction {
-        end_action(cx.views.store, cx.views.player, &self.video_id, mode, loop_short, cx.views.now_ms)
-    }
-
-    /// Carries out a decision of [`PlayerScreen::decide`] other than staying.
+    /// Carries out a decision of [`next_action`] or [`end_of_video`] other than staying.
     fn carry_out(&mut self, a: crate::next_up::EndAction, fx: &mut Effects<'_, YtHost>) {
         use crate::next_up::EndAction;
         match a {
@@ -611,10 +615,15 @@ impl PlayerScreen {
     /// OSD button `i` pressed (pointer or OK); see [`osd_button`] for the order.
     fn press_osd(&mut self, i: usize, cx: &Cx<'_, YtHost>, fx: &mut Effects<'_, YtHost>) {
         self.remember(i);
+        // Selected while it is pressed: a button that opens something clears the selection.
+        let before = self.osd_sel.replace(i);
         self.press_osd_inner(i, cx, fx);
         // It opened a menu or a page (the selection went with it, the controls stay): back on
         // this button when that closes. Not for the screen dim, which hides the controls.
         self.osd_back = (self.osd_sel.is_none() && self.hud).then_some(i);
+        if self.osd_sel.is_some() {
+            self.osd_sel = before;
+        }
     }
 
     /// Button `i` was the last one focused: Up and Down from the seek bar go to its column, on
@@ -818,6 +827,10 @@ impl Machine<YtHost> for PlayerScreen {
                         return Handled::Yes;
                     }
                     fx.push(Fx::App(YtFx::Play { video_id: self.video_id.clone(), playlist: self.playlist.clone() }));
+                } else if !cx.views.player.video_id.is_empty() && cx.views.player.video_id != self.video_id {
+                    // Another video was played in a player on top of this one and left: this
+                    // page's own video again, from where it was.
+                    fx.push(Fx::App(YtFx::Play { video_id: self.video_id.clone(), playlist: self.playlist.clone() }));
                 }
                 // Back from a menu (keys pressed there): the video details show again, the
                 // dimming timeout starts over.
@@ -973,6 +986,7 @@ impl Machine<YtHost> for PlayerScreen {
                     }
                 } else if self.hud && on_bar && st.duration_ms > 0 && !st.live {
                     let to = ((x - bar.x) / bar.w).clamp(0.0, 1.0) as f64 * st.duration_ms as f64;
+                    self.drop_seek_target();
                     fx.push(Fx::App(YtFx::SeekTo(to as u64)));
                     self.preview_until = cx.views.now_ms + 1500;
                     self.show_hud(cx, fx);
@@ -1026,7 +1040,8 @@ impl Machine<YtHost> for PlayerScreen {
                         }
                         Key::Back => {
                             self.drop_seek_target();
-                            fx.invalidate(plx_machine::present::Provenance::Input);
+                            // (Up for the pending seek without a time limit: now they hide again.)
+                            self.show_hud(cx, fx);
                             return Handled::Yes;
                         }
                         _ => {}
@@ -1161,6 +1176,8 @@ impl Machine<YtHost> for PlayerScreen {
                                 return Handled::Yes;
                             }
                         }
+                        // (Up still held from the bar or the lower row stops here.)
+                        Key::Up if sel < OSD_ROW_B && *edge != Edge::Down => {}
                         Key::Up if sel < OSD_ROW_B => {
                             // Above the upper row: the controls hide (SmartTube's top edge).
                             self.hud = false;
@@ -1257,7 +1274,16 @@ impl Machine<YtHost> for PlayerScreen {
                         Handled::Yes
                     }
                     (_, WCODE_PLAY) | (_, WCODE_PAUSE) | (_, WCODE_PLAYPAUSE) => {
-                        fx.push(Fx::App(YtFx::TogglePause));
+                        // Play plays and Pause pauses (a remote with both); held, once.
+                        let phase = &cx.views.player.phase;
+                        let act = match *wcode {
+                            WCODE_PLAY => !matches!(phase, Phase::Playing | Phase::Loading | Phase::Resolving),
+                            WCODE_PAUSE => !matches!(phase, Phase::Paused | Phase::Ended | Phase::Idle | Phase::Failed(_)),
+                            _ => true,
+                        };
+                        if *edge == Edge::Down && act {
+                            fx.push(Fx::App(YtFx::TogglePause));
+                        }
                         self.show_hud(cx, fx);
                         Handled::Yes
                     }
@@ -1291,7 +1317,7 @@ impl Machine<YtHost> for PlayerScreen {
                         self.key_pair(cx.views.store.settings.channel_keys, 1, cx, fx);
                         Handled::Yes
                     }
-                    (Key::Up, _) | (Key::Down, _) if cx.views.store.play_queue.as_ref().is_some_and(|q| q.shorts) => {
+                    (Key::Up, _) | (Key::Down, _) if cx.views.store.play_queue.as_ref().is_some_and(|q| q.shorts && q.contains(&self.video_id)) => {
                         self.step_queue(if *key == Key::Up { -1 } else { 1 }, cx, fx);
                         Handled::Yes
                     }
@@ -1305,7 +1331,10 @@ impl Machine<YtHost> for PlayerScreen {
                         Handled::Yes
                     }
                     (Key::Up, _) => {
-                        // Up shows / hides the on-screen controls.
+                        // Up shows / hides the on-screen controls (held, once).
+                        if *edge != Edge::Down {
+                            return Handled::Yes;
+                        }
                         if self.hud {
                             self.hud = false;
                             self.osd_sel = None;
@@ -1321,6 +1350,7 @@ impl Machine<YtHost> for PlayerScreen {
                         let st = cx.views.player;
                         if st.duration_ms > 0 && !st.live {
                             let to = st.duration_ms * digit_key(*sym, *wcode).unwrap_or(0) / 10;
+                            self.drop_seek_target();
                             fx.push(Fx::App(YtFx::SeekTo(to)));
                             fx.push(Fx::App(YtFx::Toast(ui::fmt_time(to))));
                             self.preview_until = cx.views.now_ms + 1500;
@@ -1493,9 +1523,9 @@ impl Screen<YtHost> for PlayerScreen {
                 };
                 if ui::comments_open() {
                     // On the shrunk video beside the comments.
-                    draw_caption_at(p, &cue.text, (s.subtitle_size as f32 * 0.7) as i32, 1080.0 - 882.0 + s.subtitle_bottom_offset as f32 * 0.6, ink, 618.0);
+                    draw_caption_at(p, f.measure, &cue.text, (s.subtitle_size as f32 * 0.7) as i32, 1080.0 - 882.0 + s.subtitle_bottom_offset as f32 * 0.6, ink, (618.0, 1100.0));
                 } else {
-                    draw_caption(p, &cue.text, s.subtitle_size as i32, bottom, ink, s.subtitle_background as f32 / 100.0);
+                    draw_caption_at(p, f.measure, &cue.text, s.subtitle_size as i32, bottom, ink, (960.0, 1700.0));
                 }
             }
         }
@@ -1856,7 +1886,9 @@ fn storyboard_preview(p: plx_ui::Painter, st: &crate::host::PlayerView, at_ms: u
     if let Some(level) = yt_core::storyboard::best_level(&ex.levels, 320) {
         let fr = yt_core::storyboard::frame_at(level, at_ms, st.duration_ms);
         let (tex, tw, th) = plx_ui::tex::resolve_wh_on(1, &fr.sheet_url, 0, 0, false);
-        let (pw, ph) = (384.0, 216.0);
+        // The frame's own shape (a vertical video's is tall), within 384x216.
+        let k = (384.0 / fr.w.max(1) as f32).min(216.0 / fr.h.max(1) as f32);
+        let (pw, ph) = (fr.w as f32 * k, fr.h as f32 * k);
         let px = (bar.x + bar.w * frac - pw / 2.0).clamp(bar.x, bar.x + bar.w - pw);
         let r = Rect::new(px, bar.y - ph - 40.0, pw, ph);
         ui::fill(p, Rect::new(r.x - 4.0, r.y - 4.0, r.w + 8.0, r.h + 8.0), 10.0, ui::WHITE);
@@ -2234,12 +2266,21 @@ fn local_offset_secs() -> i64 {
 
 /// The playlist playing: the play queue when it is a playlist and holds the playing video.
 fn playing_list<'a>(cx: &Cx<'a, YtHost>, current: &str) -> Option<&'a PlayQueue> {
-    cx.views.store.play_queue.as_ref().filter(|q| q.playlist && q.contains(current))
+    list_of(cx.views.store, current)
+}
+
+fn list_of<'a>(store: &'a crate::store::Store, current: &str) -> Option<&'a PlayQueue> {
+    store.play_queue.as_ref().filter(|q| q.playlist && q.contains(current))
+}
+
+/// A playlist plays: `current` is in it, or is a "Play next" video in the middle of it.
+fn in_a_list(store: &crate::store::Store, current: &str) -> bool {
+    list_of(store, current).is_some() || resuming(store, current)
 }
 
 /// A "Play next" video plays in the middle of a playlist, which goes on after it.
-fn resuming(cx: &Cx<'_, YtHost>, current: &str) -> bool {
-    cx.views.store.play_queue.as_ref().is_some_and(|q| q.playlist && !q.contains(current) && q.resume_after.as_ref().is_some_and(|v| q.contains(v)))
+fn resuming(store: &crate::store::Store, current: &str) -> bool {
+    store.play_queue.as_ref().is_some_and(|q| q.playlist && !q.contains(current) && q.resume_after.as_ref().is_some_and(|v| q.contains(v)))
 }
 
 /// The playlist line ([`list_line`]) with a list icon before it, cut to `w` px.
@@ -2845,8 +2886,8 @@ fn refusal_text(reason: &str, signed_in: bool) -> Option<&'static str> {
 }
 
 /// The first video in "Play next" other than the one playing.
-fn queued_next(cx: &Cx<'_, YtHost>, current: &str) -> Option<String> {
-    cx.views.store.play_next.iter().map(|v| &v.video_id).find(|v| v.as_str() != current).cloned()
+fn queued_next(store: &crate::store::Store, current: &str) -> Option<String> {
+    store.play_next.iter().map(|v| &v.video_id).find(|v| v.as_str() != current).cloned()
 }
 
 /// The playing video as a record for a playlist on this TV.
@@ -2860,11 +2901,11 @@ pub fn playing_video(st: &crate::host::PlayerView) -> yt_core::local_playlists::
     }
 }
 
-fn next_video(cx: &Cx<'_, YtHost>, current: &str, repeat_list: bool) -> Option<(String, Option<String>)> {
-    let ex = cx.views.player.extras.clone();
-    let w = ex.watch.as_ref()?;
+/// What YouTube's watch page has after `current`: the next one of its playlist, else its pick.
+fn next_video(player: &crate::host::PlayerView, current: &str) -> Option<(String, Option<String>)> {
+    let w = player.extras.watch.as_ref()?;
     let items: Option<(String, Vec<String>)> = w.playlist.as_ref().map(|pl| (pl.id.clone(), pl.items.iter().map(|i| i.id.clone()).collect()));
-    crate::next_up::yt_next(items.as_ref().map(|(id, v)| (id.as_str(), v.as_slice())), autoplay_pick(w), current, repeat_list)
+    crate::next_up::yt_next(items.as_ref().map(|(id, v)| (id.as_str(), v.as_slice())), autoplay_pick(w), current, false)
 }
 
 /// The watch page's autoplay pick as (video, playlist).
@@ -2876,15 +2917,11 @@ fn autoplay_pick(w: &yt_core::watch::WatchInfo) -> Option<(String, Option<String
     })
 }
 
-/// Subtitles: centred lines on a dark backing, `bottom` px above the screen's bottom edge.
-fn draw_caption(p: plx_ui::Painter, text: &str, size: i32, bottom: f32, ink: [f32; 4], bg: f32) {
-    let _ = bg;
-    draw_caption_at(p, text, size, bottom, ink, 960.0);
-}
-
-/// Caption lines centred on `cx`, `bottom` px above the screen's bottom edge, outlined.
-fn draw_caption_at(p: plx_ui::Painter, text: &str, size: i32, bottom: f32, ink: [f32; 4], cx: f32) {
-    draw_caption_styled(p, text, size, bottom, ink, cx, SUB_STYLE.with(|s| s.get()));
+/// Caption lines centred on `at.0`, `bottom` px above the screen's bottom edge, outlined; a line
+/// wider than `at.1` goes on in the next.
+fn draw_caption_at(p: plx_ui::Painter, m: &dyn plx_machine::machine::Measure, text: &str, size: i32, bottom: f32, ink: [f32; 4], at: (f32, f32)) {
+    let lines: Vec<String> = text.lines().filter(|l| !l.trim().is_empty()).flat_map(|l| ui::wrap_lines(m, l, at.1, size, true, 4)).collect();
+    draw_caption_styled(p, &lines, size, bottom, ink, at.0, SUB_STYLE.with(|s| s.get()));
 }
 
 thread_local! {
@@ -2894,8 +2931,7 @@ thread_local! {
     static SUB_FACE: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
 }
 
-fn draw_caption_styled(p: plx_ui::Painter, text: &str, size: i32, bottom: f32, ink: [f32; 4], cx: f32, style: u8) {
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+fn draw_caption_styled(p: plx_ui::Painter, lines: &[String], size: i32, bottom: f32, ink: [f32; 4], cx: f32, style: u8) {
     let lh = size as f32 * 1.3;
     let top = 1080.0 - bottom - lh * lines.len() as f32;
     let o = (size as f32 / 16.0).max(2.0);
@@ -2932,25 +2968,6 @@ fn cap_text(p: plx_ui::Painter, s: &str, x: f32, y: f32, size: i32, ink: [f32; 4
         face => {
             ui::text_face(p, s, x, y, size, ink, ui::ALIGN_CENTER, face);
         }
-    }
-}
-
-#[allow(dead_code)]
-fn draw_caption_old(p: plx_ui::Painter, text: &str, size: i32, bottom: f32, ink: [f32; 4], bg: f32) {
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    let lh = size as f32 * 1.3;
-    let top = 1080.0 - bottom - lh * lines.len() as f32;
-    for (i, line) in lines.iter().enumerate() {
-        let w = line.chars().count() as f32 * size as f32 * 0.52 + 32.0;
-        let y = top + i as f32 * lh;
-        let _ = (w, bg);
-        // A dark outline around the glyphs (no box): the text drawn offset in black all around.
-        let o = (size as f32 / 16.0).max(2.0);
-        let outline = [0.0, 0.0, 0.0, 0.92];
-        for (dx, dy) in [(-o, 0.0), (o, 0.0), (0.0, -o), (0.0, o), (-o, -o), (o, -o), (-o, o), (o, o)] {
-            ui::text_raw(p, line, 960.0 + dx, y + dy, size, outline, ui::ALIGN_CENTER, true);
-        }
-        ui::text_raw(p, line, 960.0, y, size, ink, ui::ALIGN_CENTER, true);
     }
 }
 

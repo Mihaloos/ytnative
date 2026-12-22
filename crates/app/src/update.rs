@@ -88,7 +88,7 @@ pub fn parse_manifest(json: &str) -> Option<Release> {
 }
 
 fn fetch_latest() -> anyhow::Result<Release> {
-    let http = reqwest::blocking::Client::builder().timeout(Duration::from_secs(20)).build()?;
+    let http = yt_core::net::builder().timeout(Duration::from_secs(20)).build()?;
     let body = http.get(MANIFEST).send()?.error_for_status()?.text()?;
     parse_manifest(&body).ok_or_else(|| anyhow::anyhow!("unreadable release information"))
 }

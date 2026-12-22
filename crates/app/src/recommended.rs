@@ -166,6 +166,8 @@ fn cards() -> anyhow::Result<Vec<Item>> {
     if source.hide_members_only {
         items.retain(|i| !i.members_only);
     }
+    // And so do blocked channels.
+    items.retain(|i| !i.channel.as_ref().is_some_and(|c| source.blocked_channels.contains(c)));
     Ok(items)
 }
 

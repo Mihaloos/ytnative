@@ -60,7 +60,8 @@ pub fn page(api: &Api<'_>, channel_id: &str, sort: Sort, continuation: Option<&s
     }
     // The sort's own page arrives as a continuation, without a header: the name comes from the
     // list's first page.
-    let token = chip_token(&first_raw, sort.chip()).ok_or_else(|| anyhow!("no {:?} chip on the channel's videos tab", sort))?;
+    // A channel with a few videos has no sorts: its videos as they are.
+    let Some(token) = chip_token(&first_raw, sort.chip()) else { return Ok(first) };
     let mut out = crate::parse::page(&browse(api, json!({ "continuation": token }))?);
     if out.title.is_none() {
         out.title = first.title;

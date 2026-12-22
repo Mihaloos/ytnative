@@ -44,11 +44,13 @@ impl LogicalState for State {
 
 pub struct ChaptersScreen {
     list: VList,
+    /// How far the list was scrolled last time ([`ChaptersScreen::scroll`]).
+    at: std::cell::Cell<f32>,
 }
 
 impl ChaptersScreen {
     pub fn new(entry: EntryId) -> Self {
-        ChaptersScreen { list: VList { entry, group: G, base: BASE, rect: Rect::new(PANEL.x + 24.0, 120.0, PANEL.w - 48.0, 920.0), row_h: MIN_H, text_size: TEXT } }
+        ChaptersScreen { list: VList { entry, group: G, base: BASE, rect: Rect::new(PANEL.x + 24.0, 120.0, PANEL.w - 48.0, 920.0), row_h: MIN_H, text_size: TEXT, top: Default::default() }, at: Default::default() }
     }
     fn chapters(cx: &Cx<'_, YtHost>) -> Vec<(String, u64)> {
         cx.views.player.extras.watch.as_ref().map(|w| w.chapters.iter().map(|c| (c.title.clone(), c.start_ms)).collect()).unwrap_or_default()
@@ -67,14 +69,18 @@ impl ChaptersScreen {
             })
             .collect()
     }
-    /// How far the list is scrolled: just enough for the focused row to show whole.
+    /// How far the list is scrolled: it stays, and moves just enough for the focused row to show
+    /// whole.
     fn scroll(&self, lay: &[Lay], focus: Option<usize>) -> f32 {
         let view = self.list.rect.h;
         let total = lay.last().map_or(0.0, |l| l.y + l.h);
-        match focus.and_then(|f| lay.get(f)) {
-            Some(l) if l.y + l.h > view => (l.y + l.h - view).min((total - view).max(0.0)),
-            _ => 0.0,
+        let mut s = self.at.get();
+        if let Some(l) = focus.and_then(|f| lay.get(f)) {
+            s = s.min(l.y).max(l.y + l.h - view);
         }
+        let s = s.clamp(0.0, (total - view).max(0.0));
+        self.at.set(s);
+        s
     }
     fn row_rect(&self, l: &Lay, scroll: f32) -> Rect {
         Rect::new(self.list.rect.x, self.list.rect.y + l.y - scroll, self.list.rect.w, l.h - 6.0)

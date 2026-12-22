@@ -118,7 +118,8 @@ pub fn poll_device_login(http: &reqwest::blocking::Client, cfg: &TvConfig, code:
     if code.expired() {
         return Ok(Poll::Expired);
     }
-    let r: Value = http
+    // No answer (the network gone for a moment, a server's error page): asked again next time.
+    let r = http
         .post(TOKEN_URL)
         .json(&json!({
             "client_id": cfg.client_id,
@@ -126,9 +127,15 @@ pub fn poll_device_login(http: &reqwest::blocking::Client, cfg: &TvConfig, code:
             "code": code.device_code,
             "grant_type": "http://oauth.net/grant_type/device/1.0",
         }))
-        .send()?
-        .json()?;
-    parse_poll(&r, cfg)
+        .send()
+        .and_then(|r| r.json::<Value>());
+    match r {
+        Ok(r) => parse_poll(&r, cfg),
+        Err(e) => {
+            eprintln!("[auth] sign-in poll: {}", e.without_url());
+            Ok(Poll::Pending)
+        }
+    }
 }
 
 /// Blocking sign-in for the CLI: prints the code, polls, stores the new account as current.

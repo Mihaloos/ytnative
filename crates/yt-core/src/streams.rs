@@ -51,7 +51,7 @@ pub struct Resolved {
     pub raw: Value,
     /// YouTube refused the video to an anonymous viewer for being age-restricted (it then played
     /// with the signed-in account). Lists carry no such mark, so this is only known once resolved.
-    pub age_restricted: bool,
+    pub age_restricted: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -150,7 +150,10 @@ pub fn resolve_as(api: &Api, video_id: &str, bearer: Option<&str>, page_id: Opti
     RING_PASSED_OVER.lock().unwrap().clear();
     if TV_FIRST_ONCE.swap(false, std::sync::atomic::Ordering::Relaxed) || !FAST_START.load(std::sync::atomic::Ordering::Relaxed) {
         match tv_as(api, video_id, bearer, page_id) {
-            Ok(Ok(r)) => return Ok(r),
+            Ok(Ok(mut r)) => {
+                r.age_restricted = None; // nobody was asked who would have refused for it
+                return Ok(r);
+            }
             Ok(Err(reason)) => eprintln!("[streams] {video_id}: TV client first: refused: {reason}"),
             Err(e) => eprintln!("[streams] {video_id}: TV client first: {e:#}"),
         }
@@ -184,7 +187,7 @@ pub fn resolve_as(api: &Api, video_id: &str, bearer: Option<&str>, page_id: Opti
     if let Some(bearer) = bearer {
         match signed_in_as(api, video_id, bearer, page_id) {
             Ok(Ok(mut r)) => {
-                r.age_restricted = refusals.iter().any(|reason| is_age_refusal(reason));
+                r.age_restricted = Some(refusals.iter().any(|reason| is_age_refusal(reason)));
                 return Ok(r);
             }
             Ok(Err(reason)) => {
@@ -493,7 +496,7 @@ fn build(client: Client, video_id: &str, pr: Value) -> Resolved {
         translations,
         storyboard_spec: pr["storyboards"]["playerStoryboardSpecRenderer"]["spec"].as_str().map(str::to_string),
         raw: pr,
-        age_restricted: false,
+        age_restricted: Some(false),
     }
 }
 
@@ -536,7 +539,13 @@ impl Resolved {
     /// The audio track id in language `lang` ("de" matches "de" and "de-DE"; ids look like
     /// "de-DE.3"), if the video offers one.
     pub fn audio_track_for(&self, lang: &str) -> Option<String> {
-        let base = |l: &str| l.split(['-', '_']).next().unwrap_or(l).to_ascii_lowercase();
+        // A few languages go by two codes (YouTube's older ones).
+        let base = |l: &str| match l.split(['-', '_']).next().unwrap_or(l).to_ascii_lowercase().as_str() {
+            "iw" => "he".to_string(),
+            "tl" => "fil".to_string(),
+            "nb" => "no".to_string(),
+            b => b.to_string(),
+        };
         let want = base(lang);
         let tracks = self.audio_tracks();
         let lang_of = |id: &str| id.split('.').next().unwrap_or(id).to_string();
@@ -613,13 +622,7 @@ pub fn filter_hls(master: &str, max_height: u64) -> String {
         let l = lines[i];
         if l.starts_with("#EXT-X-STREAM-INF") {
             let uri = lines.get(i + 1).copied().unwrap_or("");
-            let height = l
-                .split("RESOLUTION=")
-                .nth(1)
-                .and_then(|r| r.split(',').next())
-                .and_then(|r| r.split('x').nth(1))
-                .and_then(|h| h.parse::<u64>().ok())
-                .unwrap_or(0);
+            let height = hls_rung(l).unwrap_or(0);
             if l.contains("avc1") && height <= max_height {
                 if let Some(g) = l.split("AUDIO=\"").nth(1).and_then(|r| r.split('"').next()) {
                     keep_groups.insert(g.to_string());
@@ -656,13 +659,20 @@ pub fn filter_hls(master: &str, max_height: u64) -> String {
     out.join("\n") + "\n"
 }
 
+/// The rung of an `#EXT-X-STREAM-INF` line ("1080p"): the short side of its RESOLUTION, so a
+/// vertical stream counts as the quality it is.
+fn hls_rung(line: &str) -> Option<u64> {
+    let (w, h) = line.split("RESOLUTION=").nth(1)?.split(',').next()?.trim().split_once('x')?;
+    Some(w.parse::<u64>().ok()?.min(h.parse().ok()?))
+}
+
 /// The shortest H.264 rendition in an HLS master (its height), for audio only on a stream that
 /// has no audio-only rendition: the least video to download and decode.
 pub fn hls_lowest_height(master: &str) -> Option<u64> {
     master
         .lines()
         .filter(|l| l.starts_with("#EXT-X-STREAM-INF") && l.contains("avc1"))
-        .filter_map(|l| l.split("RESOLUTION=").nth(1)?.split(',').next()?.split('x').nth(1)?.parse::<u64>().ok())
+        .filter_map(hls_rung)
         .min()
 }
 

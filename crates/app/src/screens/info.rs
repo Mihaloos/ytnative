@@ -66,7 +66,7 @@ pub struct InfoScreen {
 
 impl InfoScreen {
     pub fn new(entry: EntryId, video: Option<String>) -> Self {
-        InfoScreen { list: VList { entry, group: G, base: BASE, rect: Rect::new(1180.0, 180.0, 680.0, 860.0), row_h: 56.0, text_size: 24 }, scroll: 0.0, wrapped: None, video }
+        InfoScreen { list: VList { entry, group: G, base: BASE, rect: Rect::new(1180.0, 180.0, 680.0, 860.0), row_h: 56.0, text_size: 24, top: Default::default() }, scroll: 0.0, wrapped: None, video }
     }
     /// The video's page: the playing video's, or the card's once loaded.
     fn watch<'a>(&self, cx: &Cx<'a, YtHost>) -> Option<&'a yt_core::watch::WatchInfo> {

@@ -51,6 +51,8 @@ pub struct Mp4Demuxer {
     skip: u64,
     /// Inside an `mdat` of size 0 ("to the end of the file"): every further byte belongs to it.
     open_mdat: bool,
+    /// Bytes left (from `pos`) of a sized `mdat` handed out while it downloads; 0 outside one.
+    mdat_left: u64,
 }
 
 impl Default for Mp4Demuxer {
@@ -72,6 +74,7 @@ impl Mp4Demuxer {
             duration_ns: None,
             skip: 0,
             open_mdat: false,
+            mdat_left: 0,
         }
     }
 
@@ -104,6 +107,20 @@ impl Mp4Demuxer {
                 self.pos += keep_from;
                 return Ok(());
             }
+            if self.mdat_left > 0 {
+                // The same inside a box whose size is known: it ends, and other boxes follow it.
+                let len = (self.buf.len() as u64).min(self.mdat_left);
+                let done = len == self.mdat_left;
+                self.extract(len, !done)?;
+                let keep_from = if done { len } else { self.pending.iter().map(|s| s.offset.saturating_sub(self.pos)).min().unwrap_or(len).min(len) };
+                self.buf.drain(..keep_from as usize);
+                self.pos += keep_from;
+                self.mdat_left -= keep_from;
+                if !done {
+                    return Ok(());
+                }
+                continue;
+            }
             let Some((ty, hdr, size)) = box_header(&self.buf) else { return Ok(()) };
             let size = match size {
                 Some(s) => s,
@@ -133,6 +150,12 @@ impl Mp4Demuxer {
                 b"mdat" => !self.pending.is_empty(),
                 _ => false,
             };
+            // Its samples go out as they arrive (a 4K60 segment can be over 50 MB): only the sample
+            // being received is held back.
+            if interesting && &ty == b"mdat" && !self.pending.iter().any(|s| s.size as u64 > MAX_ELEMENT) {
+                self.mdat_left = size;
+                continue;
+            }
             if interesting && size > MAX_ELEMENT {
                 // Waiting for such a box would buffer without bound: the stream is corrupt.
                 self.buf.clear();
@@ -147,12 +170,6 @@ impl Mp4Demuxer {
                 return Ok(());
             }
             let size = size as usize;
-            if &ty == b"mdat" {
-                self.extract(size as u64, false)?;
-                self.buf.drain(..size);
-                self.pos += size as u64;
-                continue;
-            }
             // Consumed before parsing: a box that fails to parse must not stay at the front of
             // the buffer and fail every later push too.
             let start = self.pos;
@@ -168,13 +185,14 @@ impl Mp4Demuxer {
     }
 
     /// Moves every pending sample whose bytes lie in `buf[..avail]` to the output. `partial`: the
-    /// mdat is still arriving (size 0), so samples past `avail` stay pending.
+    /// mdat is still arriving, so samples past `avail` stay pending (and all after them: the
+    /// samples go out in their order).
     fn extract(&mut self, avail: u64, partial: bool) -> Result<()> {
         let end = self.pos + avail;
         let pending = std::mem::take(&mut self.pending);
         for s in pending {
             let Some(s_end) = s.offset.checked_add(s.size as u64) else { continue };
-            if partial && s.offset >= self.pos && s_end > end {
+            if partial && (!self.pending.is_empty() || (s.offset >= self.pos && s_end > end)) {
                 self.pending.push(s);
                 continue;
             }
@@ -376,6 +394,7 @@ impl Demuxer for Mp4Demuxer {
         self.out.clear();
         self.skip = 0;
         self.open_mdat = false;
+        self.mdat_left = 0;
         self.pos = offset;
     }
     fn duration_ns(&self) -> Option<i64> {

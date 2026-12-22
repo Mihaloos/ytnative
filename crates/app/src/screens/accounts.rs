@@ -62,9 +62,13 @@ impl LogicalState for State {
     }
 }
 
+/// The second OK on "Remove" counts this long after the first.
+const CONFIRM_MS: u32 = 5000;
+
 pub struct AccountsScreen {
     list: VList,
-    confirm_remove: Option<String>,
+    /// "Remove" pressed once: the account, and when (app time, ms).
+    confirm_remove: Option<(String, u32)>,
     /// The full page (switch, add, remove) or the quick picker a click on the sidebar's account
     /// row opens (the accounts only; switching at once).
     manage: bool,
@@ -82,7 +86,7 @@ impl AccountsScreen {
 
     fn with(entry: EntryId, manage: bool) -> Self {
         AccountsScreen {
-            list: VList { entry, group: G, base: BASE, rect: Rect::new(360.0, 200.0, 1200.0, 800.0), row_h: 60.0, text_size: 28 },
+            list: VList { entry, group: G, base: BASE, rect: Rect::new(360.0, 200.0, 1200.0, 800.0), row_h: 60.0, text_size: 28, top: Default::default() },
             confirm_remove: None,
             manage,
         }
@@ -129,16 +133,20 @@ impl Machine<YtHost> for AccountsScreen {
                         }
                         RowAct::Remove(id, name) => {
                             // Press twice to confirm.
-                            if self.confirm_remove.as_deref() == Some(id.as_str()) {
-                                self.confirm_remove = None;
+                            if self.confirm_remove.take().is_some_and(|(a, at)| a == id && cx.views.now_ms.wrapping_sub(at) < CONFIRM_MS) {
                                 fx.push(Fx::App(YtFx::Act(UserAction::RemoveAccount(id))));
                             } else {
-                                self.confirm_remove = Some(id);
+                                self.confirm_remove = Some((id, cx.views.now_ms));
                                 fx.push(Fx::App(YtFx::Toast(crate::i18n::tr("Press OK again to remove {}").replace("{}", &name))));
                             }
                         }
                     }
                 }
+                Handled::Yes
+            }
+            // Gone to another row: the removal is asked for anew.
+            ScreenEvent::FocusMoved { .. } => {
+                self.confirm_remove = None;
                 Handled::Yes
             }
             ScreenEvent::Async(_, YtMsg::Acted) | ScreenEvent::Uncover => {

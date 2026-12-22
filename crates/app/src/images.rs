@@ -39,6 +39,9 @@ fn dearrow_fallback() -> yt_core::ext::dearrow::FallbackFrame {
 }
 /// Thumbnails are scaled down to at most this width before upload (YouTube serves 640x360+).
 const MAX_W: u32 = 480;
+/// A failed thumbnail is fetched again after this long, at most this often.
+const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+const RETRIES: u32 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Status {
@@ -54,6 +57,8 @@ struct State {
     done: Vec<PosterReady<PosterKey>>,
     next: u32,
     started: bool,
+    /// How often a thumbnail failed in a row, and when last.
+    failures: HashMap<String, (u32, std::time::Instant)>,
     /// `net::online_gen` when the failures in `by_url` were last cleared.
     failed_gen: u32,
 }
@@ -73,6 +78,11 @@ impl Thumbs {
         if st.failed_gen != gen {
             st.failed_gen = gen;
             st.by_url.retain(|_, v| v.1 != Status::Failed);
+            st.failures.clear();
+        }
+        // One that failed otherwise (a server's hiccup) a few more times, a minute apart.
+        if st.failures.get(url).is_some_and(|(n, at)| *n <= RETRIES && at.elapsed() >= RETRY_AFTER) && st.by_url.get(url).is_some_and(|e| e.1 == Status::Failed) {
+            st.by_url.remove(url);
         }
         if let Some(&(k, s)) = st.by_url.get(url) {
             return (k, s, false);
@@ -112,6 +122,12 @@ impl Thumbs {
             let result = fetch(&http, &url);
             let mut st = self.st.lock().unwrap();
             let ok = result.is_ok();
+            if ok {
+                st.failures.remove(&url);
+            } else {
+                let n = st.failures.get(&url).map_or(0, |f| f.0);
+                st.failures.insert(url.clone(), (n + 1, std::time::Instant::now()));
+            }
             if !ok && gen != crate::net::online_gen() {
                 // Failed across a return online: forgotten, so the next draw fetches it again.
                 st.by_url.remove(&url);

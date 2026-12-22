@@ -152,7 +152,7 @@ impl Chat {
                 if self.failures == 1 {
                     crate::log(&format!("live chat: {e}"));
                 }
-                self.error = Some("Couldn't load the live chat".into());
+                self.error = Some(e.to_string());
                 Some(self.next((RETRY_STEP_MS * self.failures as u64).min(RETRY_MAX_MS)))
             }
         }

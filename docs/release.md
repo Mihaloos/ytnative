@@ -57,6 +57,8 @@ Guards:
    The `release` workflow builds on `windows-latest` (Rust msvc host + zig from the `ziglang`
    wheel, stub-only link), runs the yt-core tests, writes the IPK, manifest and `repo.json`,
    uploads them as workflow artifacts and creates the GitHub release.
+   Then empty `docs/release-notes.md` on main and push that (the tag keeps the notes): the next
+   daily release would list these changes again otherwise.
 4. A dry run without a release: Actions > release > "Run workflow" (workflow_dispatch) uploads the
    same files as artifacts only.
 

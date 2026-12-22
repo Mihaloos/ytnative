@@ -21,8 +21,9 @@ pub fn is_mix(playlist_id: &str) -> bool {
 }
 
 /// Marks a playlist page's continuation that goes on through the playlist panel
-/// ([`Session::playlist_page`]) rather than through `browse`: `<prefix><first video id> <token>`.
-/// The first video is what tells a window past the list's end (it starts over with it).
+/// ([`Session::playlist_page`]) rather than through `browse`:
+/// `<prefix><first video id>[,<second video id>] <token>`. The first videos are what tells a window
+/// past the list's end (it starts over with them).
 const PANEL_TOKEN: &str = "ytnative-panel:";
 
 /// Whether `continuation` is a playlist page's panel continuation ([`Session::playlist_page_more`]).
@@ -30,8 +31,21 @@ pub fn is_panel_token(continuation: &str) -> bool {
     continuation.starts_with(PANEL_TOKEN)
 }
 
-fn panel_token(first: &str, token: &str) -> String {
-    format!("{PANEL_TOKEN}{first} {token}")
+fn panel_token(head: &[String], token: &str) -> String {
+    format!("{PANEL_TOKEN}{} {token}", head.join(","))
+}
+
+/// A playlist's first two videos, from its first window ([`starts_over`]).
+pub fn head(items: &[Item]) -> Vec<String> {
+    items.iter().take(2).map(|i| i.id.clone()).collect()
+}
+
+/// Whether a later window of a list that starts with `head` went past its end and started over:
+/// the first video is there, followed by the second (or by nothing: the window ends with it). The
+/// first video alone may be in the list twice, which is no end.
+pub fn starts_over(head: &[String], items: &[Item]) -> bool {
+    let Some(first) = head.first() else { return false };
+    items.iter().enumerate().any(|(k, i)| i.id == *first && items.get(k + 1).zip(head.get(1)).is_none_or(|(n, second)| n.id == *second))
 }
 
 fn split_panel_token(continuation: &str) -> Option<(&str, &str)> {
@@ -41,14 +55,17 @@ fn split_panel_token(continuation: &str) -> Option<(&str, &str)> {
 /// The playlist page's cards followed by the panel's first window (the videos after the page's
 /// 15, without the ones it already has), and the panel's continuation to the rest.
 fn with_panel(mut page: Page, panel: PlaylistPanel) -> Page {
-    let Some(first) = panel.items.first().map(|i| i.id.clone()) else { return page };
+    if panel.items.is_empty() {
+        return page;
+    }
+    let start = head(&panel.items);
     let have: std::collections::HashSet<String> = page.shelves.iter().flat_map(|s| s.items.iter().map(|i| i.id.clone())).collect();
     let extra: Vec<Item> = panel.items.into_iter().filter(|i| !have.contains(&i.id)).collect();
     match page.shelves.last_mut() {
         Some(sh) => sh.items.extend(extra),
         None => page.shelves.push(Shelf { items: extra, ..Default::default() }),
     }
-    page.continuation = panel.continuation.map(|t| panel_token(&first, &t));
+    page.continuation = panel.continuation.map(|t| panel_token(&start, &t));
     page
 }
 
@@ -86,13 +103,14 @@ fn random_index(total: usize, rand: u64) -> usize {
 
 /// A window of the panel as the next page of a playlist page: its videos, and the continuation
 /// on, unless this window is the last (empty, no token, the token it was asked with, or past the
-/// end: the list's first video again).
+/// end: the list from its start again). `first`: the list's first videos, separated by a comma.
 fn panel_page(first: &str, asked: &str, items: Vec<Item>, next: Option<String>) -> Page {
-    let round = items.iter().any(|i| i.id == first);
+    let start: Vec<String> = first.split(',').map(str::to_string).collect();
+    let round = starts_over(&start, &items);
     let next = next.filter(|n| !items.is_empty() && !round && n != asked);
     Page {
         shelves: vec![Shelf { items, ..Default::default() }],
-        continuation: next.map(|t| panel_token(first, &t)),
+        continuation: next.map(|t| panel_token(&start, &t)),
         ..Default::default()
     }
 }
@@ -189,7 +207,7 @@ mod tests {
         assert_eq!(ids(&p), (1..=20).map(|i| format!("v{i}")).collect::<Vec<_>>());
         let c = p.continuation.unwrap();
         assert!(is_panel_token(&c));
-        assert_eq!(split_panel_token(&c), Some(("v1", "T1")));
+        assert_eq!(split_panel_token(&c), Some(("v1,v2", "T1")));
     }
 
     /// No panel window (or one with no continuation): the page as it was, ending there.
@@ -210,6 +228,11 @@ mod tests {
         assert_eq!(more.continuation.as_deref().and_then(split_panel_token), Some(("v1", "T2")));
         assert!(panel_page("v1", "T2", vec![video("v49"), video("v50"), video("v1")], Some("T3".into())).continuation.is_none());
         assert!(panel_page("v1", "T2", vec![], Some("T3".into())).continuation.is_none());
+        // The first video a second time in the middle of the list is no end; the list's start is.
+        let twice = panel_page("v1,v2", "T1", vec![video("v21"), video("v1"), video("v22")], Some("T2".into()));
+        assert_eq!(twice.continuation.as_deref().and_then(split_panel_token), Some(("v1,v2", "T2")));
+        assert!(panel_page("v1,v2", "T2", vec![video("v50"), video("v1"), video("v2")], Some("T3".into())).continuation.is_none());
+        assert!(panel_page("v1,v2", "T2", vec![video("v50"), video("v1")], Some("T3".into())).continuation.is_none());
         assert!(panel_page("v1", "T2", vec![video("v30")], None).continuation.is_none());
         assert!(panel_page("v1", "T2", vec![video("v30")], Some("T2".into())).continuation.is_none());
     }

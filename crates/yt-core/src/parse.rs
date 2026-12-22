@@ -73,7 +73,8 @@ fn collect(v: &Value, page: &mut Page, loose: &mut Shelf, depth: usize) {
                         // Its section list goes on (2026-11: Subscriptions, whose channels are
                         // the tabs, keeps its next page here).
                         if page.continuation.is_none() {
-                            page.continuation = continuation_token(&c["tvSurfaceContentRenderer"]["content"]["sectionListRenderer"]["continuations"]);
+                            let inner = &c["tvSurfaceContentRenderer"]["content"];
+                            page.continuation = continuation_token(&inner["sectionListRenderer"]["continuations"]).or_else(|| continuation_token(&inner["gridRenderer"]["continuations"]));
                         }
                     }
                 }

@@ -336,9 +336,14 @@ pub fn resolve(http: &reqwest::blocking::Client, id: Option<&str>) -> Result<Opt
         Ok(true) => {
             clear_refresh_failure(&a.token.refresh_token);
             let _g = lock();
-            let mut s = Store::load()?;
-            s.update_token(&a.token);
-            s.save()?;
+            // Not kept (a full disk, say): it still works for this call.
+            let kept = Store::load().and_then(|mut s| {
+                s.update_token(&a.token);
+                s.save()
+            });
+            if let Err(e) = kept {
+                eprintln!("[accounts] the refreshed token was not saved: {e:#}");
+            }
         }
         Ok(false) => {}
         // Offline, or the grant was revoked: keep going with the old token instead of failing

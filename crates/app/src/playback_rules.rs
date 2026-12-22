@@ -125,10 +125,16 @@ pub fn resume_start(r: Resume, asked: Option<u64>, stored: Option<(u64, u64, boo
 }
 
 /// Whether stopping stores the position: only a video that really played (a BACK while it was
-/// still loading would store 0 over the resume point), with a length, live only when allowed, and
-/// with the watch history on for it.
+/// still loading would store 0 over the resume point), with a length (a live stream has none),
+/// live only when allowed, and with the watch history on for it.
 pub fn keeps_position(video_id: &str, duration_ms: u64, played: bool, live: bool, resume_live: bool, history_on: bool) -> bool {
-    !video_id.is_empty() && duration_ms > 0 && played && (!live || resume_live) && history_on
+    !video_id.is_empty() && (duration_ms > 0 || live) && played && (!live || resume_live) && history_on
+}
+
+/// The place in a live stream to come back to (seconds of its time): only one clearly behind
+/// live (`edge_ms`, its newest media).
+pub fn live_place(position_ms: u64, edge_ms: u64) -> Option<u64> {
+    (edge_ms.saturating_sub(position_ms) > 60_000).then_some(position_ms / 1000)
 }
 
 /// What SponsorBlock does at one moment.
@@ -367,6 +373,9 @@ mod tests {
         assert!(!keeps_position("", 1000, true, false, false, true));
         assert!(!keeps_position("v", 1000, true, true, false, true), "live without the live setting");
         assert!(keeps_position("v", 1000, true, true, true, true));
+        assert!(keeps_position("v", 0, true, true, true, true), "a live stream has no length");
+        assert_eq!(live_place(3_000_000, 3_600_000), Some(3000));
+        assert_eq!(live_place(3_570_000, 3_600_000), None, "at live");
         assert!(!keeps_position("v", 1000, true, false, false, false), "history off");
     }
 }

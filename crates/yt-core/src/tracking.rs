@@ -63,6 +63,11 @@ pub struct Tracking {
 }
 
 impl Tracking {
+    /// The user jumped to `pos`: the next segment starts there.
+    pub fn seeked(&mut self, pos: f64) {
+        self.segment_start = pos;
+    }
+
     pub fn from_player(video_id: &str, pr: &Value, client_version: &str) -> Option<Tracking> {
         let pt = &pr["playbackTracking"];
         let url = |k: &str| pt[k]["baseUrl"].as_str().map(str::to_string);
@@ -318,7 +323,7 @@ impl Session {
 
     /// The user jumped to `pos`: the next segment starts there.
     pub fn report_seek(&mut self, t: &mut Tracking, pos: f64) {
-        t.segment_start = pos;
+        t.seeked(pos);
     }
 
     /// "Mark as watched": records the video in the account's watch history as watched to the end,

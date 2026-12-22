@@ -477,6 +477,12 @@ fn main() {
                     sdl::SDL_MOUSEBUTTONDOWN if ev[16] == 1 => {
                         let (x, y) = input::pointer_xy(&ev);
                         mouse_down = true;
+                        // A click is the viewer being back, as a key is (below).
+                        if saver::showing() {
+                            rig.saver_key();
+                        } else {
+                            viewer_back = true;
+                        }
                         inputs.push(input::click(x, y, tick));
                     }
                     sdl::SDL_MOUSEBUTTONUP if ev[16] == 1 => {
@@ -532,7 +538,8 @@ fn main() {
                         // BACK and EXIT leave the player instead: they start nothing again. Nor
                         // does a key over a screen saver: it closes the saver, whose video would
                         // lose the decoder again (the video comes back once the saver is gone).
-                        if state & 0xff != 0 && !matches!(wcode, 461 | 482 | 505) {
+                        // (484 is the pointer timing out, no key anybody pressed.)
+                        if state & 0xff != 0 && !matches!(wcode, 461 | 482 | 484 | 505) {
                             if saver::showing() {
                                 rig.saver_key();
                             } else {
@@ -556,6 +563,7 @@ fn main() {
                                     if blanked {
                                         wake = true; // the waking key does nothing else
                                     } else {
+                                        last_input = now;
                                         color_press(&act, &mut rig, &mut d, now);
                                     }
                                 }
@@ -564,7 +572,8 @@ fn main() {
                         }
                         // Play / pause media keys while comments, a menu or chapters cover the
                         // player: the overlay has focus, so the player screen would never see them.
-                        if media_key_over_overlay(wcode, state & 0xff != 0 && state & 0x100 == 0, &mut rig, &d) {
+                        if media_key_over_overlay(wcode, state & 0xff != 0 && state & 0x100 == 0, &mut rig, &d, blanked, &mut wake) {
+                            last_input = now;
                             continue;
                         }
                         let k = input::key_input(sym, wcode, state, tick);
@@ -580,6 +589,8 @@ fn main() {
                             away_since = Some(std::time::SystemTime::now());
                         }
                         foreground = false;
+                        // A button held on the way out is released over another app.
+                        mouse_down = false;
                         wl::release();
                     }
                     sdl::SDL_APP_DIDENTERFOREGROUND => {
@@ -624,13 +635,15 @@ fn main() {
                                     if blanked {
                                         wake = true;
                                     } else {
+                                        last_input = now;
                                         color_press(&act, &mut rig, &mut d, now);
                                     }
                                 }
                                 continue;
                             }
                         }
-                        if media_key_over_overlay(wcode, edge == plx_machine::machine::Edge::Down, &mut rig, &d) {
+                        if media_key_over_overlay(wcode, edge == plx_machine::machine::Edge::Down, &mut rig, &d, blanked, &mut wake) {
+                            last_input = now;
                             continue;
                         }
                     }
@@ -647,7 +660,8 @@ fn main() {
                 rig.player.seek_to(end);
             }
 
-            if !inputs.is_empty() || wake {
+            // (The pointer timing out is nobody's doing: it keeps no screen lit and wakes none.)
+            if wake || inputs.iter().any(|i| !matches!(i.kind, plx_machine::machine::InputKind::PointerHidden)) {
                 last_input = now;
                 rig.last_key_ms = now;
                 if std::env::var_os("YTNATIVE_FRAME_DEBUG").is_some() {
@@ -690,6 +704,7 @@ fn main() {
             let at_player = d.top_screen().map(|s| s.name()) == Some("player") || rig.mini.on;
             if let Some((video_id, playlist)) = rig.system_restart.take_if(|_| foreground && at_player) {
                 if d.top_screen().map(|s| s.name()) == Some("player") {
+                    rig.keep_origin(&video_id);
                     d.request(MachineId::Nav, NavOp::Replace(YtArg::Player { video_id, playlist }));
                 } else if rig.mini.on {
                     // No player page to replace: the mini player starts it again in its window.
@@ -734,6 +749,11 @@ fn main() {
                     play_after_pop = None; // the viewer went elsewhere meanwhile
                 }
             }
+            // Another account came while the player was open: its video was stopped, its page goes.
+            if std::mem::take(&mut rig.close_player) && d.pages().iter().any(|(_, n)| *n == "player") {
+                close_player(&mut d);
+            }
+            rig.page_top = d.pages().last().map(|(e, _)| *e);
             if let Some(l) = lounge.as_mut() {
                 rig.store.lounge_code = l.code.lock().unwrap().clone();
                 let top = d.top_screen().map(|s| s.name());
@@ -741,8 +761,11 @@ fn main() {
                 let over_player = rig.player.active() && !rig.mini.on && (ui::comments_open() || ui::menu_open() || matches!(top, Some("comments" | "menu" | "info" | "chapters")));
                 let in_player = top == Some("player") || over_player;
                 match l.poll(&rig.player_view) {
-                    lounge::Action::Play { video_id, start_ms, playlist } => {
-                        rig.phone_video = Some(video_id.clone());
+                    lounge::Action::Play { video_id, start_ms, playlist, videos } => {
+                        rig.pending_phone = Some(video_id.clone());
+                        if !videos.is_empty() {
+                            rig.phone_queue(videos);
+                        }
                         if let Some(ms) = start_ms {
                             rig.pending_start = Some((video_id.clone(), ms));
                         }
@@ -757,6 +780,19 @@ fn main() {
                             replace_player(&mut d, arg, &mut play_after_pop);
                         } else {
                             d.request(MachineId::Nav, NavOp::Push(arg));
+                        }
+                        last_input = now;
+                        rig.last_key_ms = now;
+                    }
+                    lounge::Action::Queue(videos) => rig.phone_queue(videos),
+                    a @ (lounge::Action::Next | lounge::Action::Previous) => {
+                        if let Some((video_id, playlist)) = rig.phone_step(matches!(a, lounge::Action::Next)) {
+                            rig.pending_phone = Some(video_id.clone());
+                            if in_player {
+                                replace_player(&mut d, YtArg::Player { video_id, playlist }, &mut play_after_pop);
+                            } else if rig.mini.on {
+                                rig.mini_play(video_id, playlist);
+                            }
                         }
                         last_input = now;
                         rig.last_key_ms = now;
@@ -815,14 +851,22 @@ fn main() {
                             K::Enter => (13, 0),
                             K::Back => (0, 482),
                         };
-                        inputs.push(input::key_input(sym, wcode, 1, tick));
-                        inputs.push(input::key_input(sym, wcode, 0, tick));
                         // The phone's keys come after the remote's were counted: they are keys
-                        // to the mini player's idle clock all the same (its page must not dim
-                        // while it is being used, and a black one wakes at the first of them).
-                        if rig.mini.on {
-                            rig.last_key_ms = now;
+                        // to the idle clocks all the same, and the one that wakes a blanked
+                        // screen does nothing else.
+                        last_input = now;
+                        if blanked {
+                            blanked = false;
+                            screen_off = false;
+                            plx_machine::idle::invalidate();
+                            log("idle: wake");
+                        } else {
+                            inputs.push(input::key_input(sym, wcode, 1, tick));
+                            inputs.push(input::key_input(sym, wcode, 0, tick));
                         }
+                        // (The mini player's page must not dim while it is being used, and the
+                        // sleep timer counts them too.)
+                        rig.last_key_ms = now;
                     }
                     lounge::Action::None => {}
                 }
@@ -860,9 +904,15 @@ fn main() {
             links.extend(fresh);
             let ready = d.top_screen().is_some();
             for raw in if ready { std::mem::take(&mut links) } else { Vec::new() } {
-                // A link (cast, voice search) is activity: it wakes a blanked screen.
-                last_input = now;
-                match deeplink(&raw) {
+                let link = deeplink(&raw);
+                // A link (cast, voice search) is activity: it wakes a blanked screen, one a
+                // colour button turned off too.
+                if link.is_some() {
+                    last_input = now;
+                    rig.last_key_ms = now;
+                    screen_off = false;
+                }
+                match link {
                     Some(Link::Video(v)) => {
                         log(&format!("launch: play {v}"));
                         let arg = YtArg::Player { video_id: v, playlist: None };
@@ -876,7 +926,7 @@ fn main() {
                     }
                     Some(Link::Search(_)) if rig.store.settings.child_mode => log("launch: search refused (child mode)"),
                     Some(Link::Search(q)) => {
-                        log(&format!("launch: search {q}"));
+                        log("launch: search");
                         d.request(MachineId::Nav, NavOp::Push(YtArg::Feed(store::FeedKey::Search { query: q, params: None })));
                     }
                     None => {}
@@ -1145,13 +1195,11 @@ fn main() {
 /// under the mini player it is counted as a key here: a dimmed page lights up, and on a black
 /// one that is all the press does (its action would run unseen).
 fn color_press(act: &str, rig: &mut AppRig, d: &mut Dispatcher<YtHost>, now: u32) {
-    if rig.mini.on {
-        let black = rig.mini.black();
-        rig.last_key_ms = now;
-        if black {
-            ui::animating();
-            return;
-        }
+    let black = rig.mini.on && rig.mini.black();
+    rig.last_key_ms = now;
+    if black {
+        ui::animating();
+        return;
     }
     color_key(act, rig, d);
 }
@@ -1177,7 +1225,8 @@ fn mini_input(inputs: &mut Vec<plx_machine::machine::InputEvent<u32>>, rig: &mut
             mini::Do::Pause(wcode) => {
                 let playing = rig.player_view.phase == player::Phase::Playing;
                 let toggle = match wcode {
-                    450 => !playing,
+                    // (Not while it loads: a toggle then would pause it as it starts.)
+                    450 => matches!(rig.player_view.phase, player::Phase::Paused | player::Phase::Ended),
                     72 => playing,
                     _ => true,
                 };
@@ -1316,8 +1365,9 @@ fn mini_draw(rig: &AppRig) {
 
 /// A remapped colour button (settings → Remote control).
 /// Play (450), pause (72) and play/pause (261) while an overlay sits on the playing video.
-/// Returns true when the key was taken (`down`: the press, not the release or a repeat).
-fn media_key_over_overlay(wcode: u32, down: bool, rig: &mut AppRig, d: &Dispatcher<YtHost>) -> bool {
+/// Returns true when the key was taken (`down`: the press, not the release or a repeat). On a
+/// blanked screen the press only wakes it (`wake`).
+fn media_key_over_overlay(wcode: u32, down: bool, rig: &mut AppRig, d: &Dispatcher<YtHost>, blanked: bool, wake: &mut bool) -> bool {
     if !matches!(wcode, 450 | 72 | 261) || !rig.player.active() {
         return false;
     }
@@ -1327,15 +1377,19 @@ fn media_key_over_overlay(wcode: u32, down: bool, rig: &mut AppRig, d: &Dispatch
     if !overlay {
         return false;
     }
-    if down {
-        let paused = rig.player_view.phase == player::Phase::Paused;
+    if down && blanked {
+        *wake = true;
+    } else if down {
+        rig.last_key_ms = rig.now_ms;
+        // (One that ended plays again, as with the player's own button.)
+        let halted = matches!(rig.player_view.phase, player::Phase::Paused | player::Phase::Ended);
         let toggle = match wcode {
-            450 => paused,
-            72 => !paused,
+            450 => halted,
+            72 => !halted,
             _ => true,
         };
         if toggle {
-            rig.viewer_toggle_pause();
+            rig.viewer_play_pause();
         }
     }
     true
@@ -1407,17 +1461,24 @@ fn color_key(act: &str, rig: &mut AppRig, d: &mut Dispatcher<YtHost>) {
     match act {
         "search" if rig.store.settings.child_mode => {}
         "search" if close_pages(d, &["search"]) => {}
-        "search" => d.request(MachineId::Nav, NavOp::Push(YtArg::Search)),
+        "search" => {
+            rig.pause_under_page();
+            d.request(MachineId::Nav, NavOp::Push(YtArg::Search));
+        }
         "settings" if close_pages(d, &["settings", "pin"]) => {}
         "settings" => {
             let locked = !rig.store.settings.settings_pin.is_empty();
+            rig.pause_under_page();
             d.request(
                 MachineId::Nav,
                 NavOp::Push(if locked { YtArg::Pin(host::PinPurpose::OpenSettings) } else { YtArg::Settings(host::SettingsPage::Root) }),
             );
         }
         "accounts" if close_pages(d, &["accounts"]) => {}
-        "accounts" => d.request(MachineId::Nav, NavOp::Push(YtArg::Accounts)),
+        "accounts" => {
+            rig.pause_under_page();
+            d.request(MachineId::Nav, NavOp::Push(YtArg::Accounts));
+        }
         "subtitles" => {
             rig.store.settings.subtitles = !rig.store.settings.subtitles;
             rig.save_settings();
@@ -1427,9 +1488,9 @@ fn color_key(act: &str, rig: &mut AppRig, d: &mut Dispatcher<YtHost>) {
         "speed" if !rig.player.active() => rig.store.toast = Some(("No video is playing".into(), rig.now_ms + 2500)),
         "speed" => {
             const R: [f32; 7] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 0.5];
-            let cur = rig.player_view.rate;
+            let cur = rig.speed_now();
             let i = R.iter().position(|r| (r - cur).abs() < 0.01).map_or(1, |i| (i + 1) % R.len());
-            rig.player.set_rate(R[i]);
+            rig.set_speed(R[i]);
             rig.remember_speed(R[i]);
             rig.store.toast = Some((format!("{}x", R[i]), rig.now_ms + 2500));
         }

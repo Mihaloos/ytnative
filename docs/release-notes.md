@@ -15,3 +15,20 @@
 - Fixed: a video that comes back paused (after a screen saver, or after another app took the TV's video player) no longer plays for a moment, with sound, before it pauses. Thanks @TheHussein (#81)
 - Fixed: a video that starts again after the TV took its decoder (a screen saver, another app) keeps its title, channel and info on screen while it loads, instead of clearing the player and loading them all again. Thanks @TheHussein (#81)
 - Fixed: with "Original video titles" on, the "Continue watching" row keeps the original titles (it showed YouTube's translation again after the history loaded and after each video), and the titles change in small groups as they arrive instead of all at once several seconds later. Thanks @TheHussein (#80)
+- Fixed: casting from a phone: the queue you make on the phone plays on past its first video, the phone's Next and Previous work, a pairing code stays valid while a phone is connected, and phones can find the TV again when the network wasn't ready at start
+- Fixed: long waits on bad connections: a server that never answers is given up on sooner, and a page that loads slowly no longer holds up a video about to start or the search suggestions
+- Fixed: live streams (ytnative's own player engine): going back to live after a long pause lands at live, a connection too slow for the quality is noticed instead of rebuffering endlessly, and a stream whose broadcaster starts over keeps playing
+- Fixed: "Remember live stream position" works again, for a place clearly behind live
+- Fixed: a video whose picture ends before its sound now ends and goes on to the next one
+- Fixed: watch history: a video played again from its end or sought back into is reported to YouTube again, and nothing is reported to an account you switched to midway
+- Fixed: switching accounts closes the video that was playing; a YouTube Kids profile no longer shows this TV's "Continue watching"; and each account has its own list of channels for Notifications
+- Fixed: a like, subscription, bell or playlist change that YouTube refuses is taken back on screen too
+- Fixed: playlists: a video that is in a playlist twice no longer cuts the playlist short, copying a playlist to this TV takes all its videos (not only the first 15), and Previous in Shorts and lists opened from elsewhere stays in the right list
+- Fixed: coming back to a video after another one was opened over it plays the right video again; opening a channel, a search or Share from the player's menu pauses the video under it
+- Fixed: subtitles too wide for the screen go on in the next line, two shown at the same time are both shown, and Hebrew, Norwegian, Filipino and Chinese tracks are found under their other language codes
+- Fixed: SponsorBlock: a segment you are asked about no longer hides a sponsor inside it, segments marked "mute" are no longer cut out, and switching SponsorBlock on during a video works for that video
+- Fixed: the remote: Play only plays and Pause only pauses, keys sent from a phone and clicks count as activity for the screen timers, and a key that wakes a black screen does nothing else
+- Fixed: menus and lists keep their place when you go back up in them, instead of sliding under the focus or the pointer
+- Fixed: the seek preview of a vertical video is no longer stretched; a time in a comment only jumps when its own video is playing; blocked channels no longer show in the TV's Home row
+- Fixed: thumbnails that failed to load are tried again, the Library's YouTube playlists too, and signing in survives a short network failure
+- Fixed: the log (and so the problem report) no longer contains what you searched for or said to the voice search

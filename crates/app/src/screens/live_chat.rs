@@ -136,7 +136,7 @@ pub struct LiveChatScreen {
 impl LiveChatScreen {
     pub fn new(entry: EntryId) -> Self {
         LiveChatScreen {
-            list: VList { entry, group: G, base: BASE, rect: Rect::new(PANEL.x + 20.0, 100.0, PANEL.w - 40.0, 970.0), row_h: 970.0, text_size: TEXT },
+            list: VList { entry, group: G, base: BASE, rect: Rect::new(PANEL.x + 20.0, 100.0, PANEL.w - 40.0, 970.0), row_h: 970.0, text_size: TEXT, top: Default::default() },
             scroll: Default::default(),
             last: std::cell::Cell::new((0.0, 0.0)),
             newest: None,
@@ -356,7 +356,7 @@ impl LiveChatScreen {
                 // Network trouble in plain words.
                 match crate::net::classify(e) {
                     Some(n) => n.title(),
-                    None => e,
+                    None => "Couldn't load the live chat",
                 }
             } else {
                 "No messages yet"

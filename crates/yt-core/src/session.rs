@@ -182,17 +182,27 @@ impl Session {
         if !self.signed_in() {
             return Ok(Page::default());
         }
-        let inbox = self.raw(crate::notifications::ENDPOINT, crate::notifications::request(ctoken));
-        match inbox {
-            Ok(v) => Ok(crate::notifications::page(&v)),
-            Err(e) if ctoken.is_some() => Err(e),
+        if ctoken.is_some() {
+            return Ok(crate::notifications::page(&self.raw(crate::notifications::ENDPOINT, crate::notifications::request(ctoken))?));
+        }
+        match self.notifications_inbox() {
+            Some(page) => Ok(page),
+            None => crate::notifications::rss_page(&self.http, &crate::bell_channels::ids()),
+        }
+    }
+
+    /// The inbox's first page; None when YouTube refuses it (the channels' RSS feeds are read
+    /// instead, which needs no session).
+    pub fn notifications_inbox(&mut self) -> Option<Page> {
+        match self.raw(crate::notifications::ENDPOINT, crate::notifications::request(None)) {
+            Ok(v) => Some(crate::notifications::page(&v)),
             Err(e) => {
                 // Once per run: the inbox fails the same way every time.
                 static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     eprintln!("[notifications] inbox unavailable, using the channels' RSS feeds: {e}");
                 }
-                crate::notifications::rss_page(&self.http, &crate::bell_channels::ids())
+                None
             }
         }
     }
@@ -221,14 +231,21 @@ impl Session {
         crate::streams::resolve_tv(&self.api(), video_id, bearer.as_deref(), self.page_id.as_deref())
     }
 
-    /// Search suggestions (the same endpoint SmartTube uses for the TV keyboard).
+    /// [`suggestions`] with the session's client.
     pub fn suggestions(&self, prefix: &str) -> Result<Vec<String>> {
+        suggestions(&self.http, prefix)
+    }
+}
+
+/// Search suggestions (the same endpoint SmartTube uses for the TV keyboard). They need no
+/// session: a page loading in it does not hold them up.
+pub fn suggestions(http: &reqwest::blocking::Client, prefix: &str) -> Result<Vec<String>> {
+    {
         let url = "https://suggestqueries-clients6.youtube.com/complete/search";
         // In the interface language and content country, as the searches themselves.
         let hl = crate::innertube::content_language().unwrap_or_else(|| "en".into());
         let gl = crate::innertube::content_country().unwrap_or_else(|| "US".into());
-        let txt = self
-            .http
+        let txt = http
             .get(url)
             // The answer in UTF-8: by default it comes in Latin-1 (accented queries came back as
             // broken letters).

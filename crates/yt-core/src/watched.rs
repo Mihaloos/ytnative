@@ -25,7 +25,7 @@ impl Watched {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        let mut w: Watched = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let mut w: Watched = crate::fsutil::load_json_or_default(path);
         w.path = Some(path.to_path_buf());
         w
     }

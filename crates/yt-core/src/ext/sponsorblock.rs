@@ -233,11 +233,12 @@ fn json_list<'a>(items: impl Iterator<Item = &'a str>) -> String {
     serde_json::to_string(&v).unwrap()
 }
 
-/// Segments of `video_id` in `categories` (all action types), sorted by start. Empty when the
+/// Segments of `video_id` in `categories`, sorted by start. Not the "mute" ones: the picture is
+/// meant to stay, and the player cannot mute a part, so acting on one would cut it out. Empty when the
 /// video has none. Tries [`SERVER`], then [`SERVER_ALT`].
 pub fn fetch(http: &Client, video_id: &str, categories: &[Category]) -> Result<Vec<Segment>> {
     let cats = json_list(categories.iter().map(|c| c.as_str()));
-    let actions = json_list(["skip", "mute", "full", "poi", "chapter"].into_iter());
+    let actions = json_list(["skip", "full", "poi", "chapter"].into_iter());
     let path = format!("/api/skipSegments/{}", hash_prefix(video_id));
     let query = [("categories", cats.as_str()), ("actionTypes", actions.as_str())];
     let mut last_err = None;

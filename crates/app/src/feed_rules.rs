@@ -25,6 +25,8 @@ pub struct Prime {
     /// Any video / audio unit fed at all.
     pub any_video: bool,
     pub any_audio: bool,
+    /// The audio is fed to its end (it may stop before the picture does, or before a seek's target).
+    pub audio_done: bool,
     /// Both tracks are fed to their end (a short clip, or the end of the video).
     pub all_fed: bool,
     /// The pipeline takes no more video for now (a seek whose keyframe lies far before its target
@@ -37,8 +39,8 @@ pub struct Prime {
 /// Whether priming may end and Play be sent: enough of both tracks; or a lot of video with the
 /// audio started (or given up on); or everything fed.
 pub fn primed(p: Prime) -> bool {
-    let audio_ready_or_given_up = !p.has_audio || p.any_audio || p.waited > PRIME_AUDIO_WAIT;
-    (p.video_ns >= PRIME_NS && (!p.has_audio || p.audio_ns >= PRIME_AUDIO_NS))
+    let audio_ready_or_given_up = !p.has_audio || p.any_audio || p.audio_done || p.waited > PRIME_AUDIO_WAIT;
+    (p.video_ns >= PRIME_NS && (!p.has_audio || p.audio_done || p.audio_ns >= PRIME_AUDIO_NS))
         || (p.video_ns >= PRIME_VIDEO_MAX_NS && audio_ready_or_given_up)
         || (p.all_fed && p.any_video)
         || (p.pipeline_full && p.any_video && audio_ready_or_given_up)
@@ -61,6 +63,16 @@ pub const STALL_AFTER: Duration = Duration::from_millis(700);
 pub const REBUFFER_TARGET_NS: i64 = 3_000_000_000;
 /// How much further than usual the feed may run while the picture is stalled with media at hand.
 pub const STALL_EXTRA_MAX_NS: i64 = 4_000_000_000;
+
+/// Where a live stream starts: `asked` (a restart where the viewer was, a remembered place; 0:
+/// none) when that is clearly behind live and YouTube still has it (12 hours), else a little
+/// behind the newest segment (`edge_ns`).
+pub fn live_start(asked_ns: i64, edge_ns: i64, delay_ns: i64) -> i64 {
+    const NEAR_LIVE_NS: i64 = 30_000_000_000;
+    const KEPT_NS: i64 = 12 * 3600 * 1_000_000_000;
+    let at_edge = (edge_ns - delay_ns).max(0);
+    if asked_ns > 0 && asked_ns < at_edge - NEAR_LIVE_NS && asked_ns > at_edge - KEPT_NS { asked_ns } else { at_edge }
+}
 
 /// What to do about a picture that has not moved for `stalled_for` while playing.
 #[derive(Debug, PartialEq)]
@@ -125,6 +137,24 @@ pub fn lower_quality(width: u32, height: u32) -> Option<u32> {
 #[cfg(test)]
 mod slow_tests {
     use super::*;
+
+    #[test]
+    fn a_live_stream_starts_where_it_was_left_only_clearly_behind_live() {
+        const S: i64 = 1_000_000_000;
+        assert_eq!(live_start(0, 1000 * S, 12 * S), 988 * S);
+        assert_eq!(live_start(400 * S, 1000 * S, 12 * S), 400 * S, "rewound: stays there");
+        assert_eq!(live_start(970 * S, 1000 * S, 12 * S), 988 * S, "was at the live edge");
+        assert_eq!(live_start(5000 * S, 1000 * S, 12 * S), 988 * S, "past the edge");
+        assert_eq!(live_start(0, 5 * S, 12 * S), 0);
+        assert_eq!(live_start(400 * S, 100_000 * S, 12 * S), 99_988 * S, "no longer there");
+    }
+
+    #[test]
+    fn audio_that_ended_is_not_waited_for() {
+        let p = Prime { has_audio: true, video_ns: PRIME_NS, any_video: true, ..Default::default() };
+        assert!(!primed(p));
+        assert!(primed(Prime { audio_done: true, ..p }));
+    }
 
     #[test]
     fn two_rebufferings_within_a_minute_mean_too_slow() {

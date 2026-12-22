@@ -78,11 +78,11 @@ pub enum YtArg {
     /// "Who's watching?" at start: the accounts as big pictures, as YouTube's TV app asks.
     WhoIsWatching,
     /// OK on a comment with times in it: jump to one of them, or open its replies
-    /// (replies continuation, author).
-    CommentTimes(Vec<u64>, Option<(String, String)>),
+    /// (replies continuation, author). Last, the comments' video.
+    CommentTimes(Vec<u64>, Option<(String, String)>, String),
     Comments(String),
-    /// Replies to one comment: (replies continuation, parent author).
-    Replies(String, String),
+    /// Replies to one comment: (replies continuation, parent author, the comments' video).
+    Replies(String, String, String),
     /// Video info: description + chapters.
     Info,
     /// The same page for a video that isn't playing (a card's menu, #39), by video id: its page
@@ -442,9 +442,9 @@ impl Mounter<YtHost> for Mount {
             YtArg::Accounts => Box::new(screens::accounts::AccountsScreen::new(entry)),
             YtArg::AccountsSwitch => Box::new(screens::accounts::AccountsScreen::switcher(entry)),
             YtArg::WhoIsWatching => Box::new(screens::accounts::WhoScreen::new(entry)),
-            YtArg::CommentTimes(times, replies) => Box::new(screens::menu::MenuScreen::comment_times(entry, times, replies.clone())),
-            YtArg::Comments(v) => Box::new(screens::comments::CommentsScreen::new(entry, v.clone(), None)),
-            YtArg::Replies(token, author) => Box::new(screens::comments::CommentsScreen::new(entry, token.clone(), Some(author.clone()))),
+            YtArg::CommentTimes(times, replies, video) => Box::new(screens::menu::MenuScreen::comment_times(entry, times, replies.clone(), video)),
+            YtArg::Comments(v) => Box::new(screens::comments::CommentsScreen::new(entry, v.clone(), None, v.clone())),
+            YtArg::Replies(token, author, video) => Box::new(screens::comments::CommentsScreen::new(entry, token.clone(), Some(author.clone()), video.clone())),
             YtArg::Info => Box::new(screens::info::InfoScreen::new(entry, None)),
             YtArg::VideoInfo(v) => Box::new(screens::info::InfoScreen::new(entry, Some(v.clone()))),
             YtArg::Chapters => Box::new(screens::chapters::ChaptersScreen::new(entry)),
@@ -466,13 +466,14 @@ type Job = Box<dyn FnOnce(&Mutex<Option<yt_core::session::Session>>) -> Work + S
 /// Results workers post back to the main thread.
 enum Work {
     /// `restored`: the action wrote the app's files from a backup (or tried to).
-    Toast { msg: String, accounts_changed: bool, restored: bool },
+    /// `undo`: a refused action's mark on screen to take back, with `account_epoch` when asked.
+    Toast { msg: String, accounts_changed: bool, restored: bool, undo: Option<(u64, Undo)> },
     /// These three lead with `AppRig::account_epoch` when asked: another account's are dropped.
     ChannelInfo(u64, String, Option<bool>),
     Playlists(u64, String, Vec<yt_core::actions::PlaylistOption>),
     /// DeArrow replacements: (video id, title, thumbnail url).
     Branding(Vec<(String, Option<String>, Option<String>)>),
-    Comments { video_id: String, page: Option<yt_core::comments::CommentsPage>, append: bool },
+    Comments { video_id: String, page: Result<yt_core::comments::CommentsPage, String>, append: bool },
     VideoInfo(u64, String, Result<yt_core::watch::WatchInfo, String>),
     /// `epoch`: `AppRig::feeds_epoch` when asked; a page of an older epoch (asked before the feeds
     /// were cleared: another account or region) is dropped.
@@ -480,7 +481,8 @@ enum Work {
     Shelf { epoch: u64, key: FeedKey, row: usize, token: String, result: Result<(Vec<yt_core::model::Item>, Option<String>), String> },
     /// The account's YouTube history, read for Home's "Continue watching" (of `feeds_epoch`).
     ContinueHistory { epoch: u64, result: Result<Vec<yt_core::model::Item>, String> },
-    Suggestions(Vec<String>),
+    /// Leads with `AppRig::suggest_seq` when asked: an older query's are dropped.
+    Suggestions(u64, Vec<String>),
     /// A sign-in worker's progress: (its run number, state). Only the latest run's count.
     SignIn(u32, SignIn),
     /// A YouTube playlist's videos, read for "Copy to this TV": (title, videos or the error).
@@ -488,8 +490,9 @@ enum Work {
     /// A window of the play queue's YouTube playlist (`asked`: the token it was asked with, None
     /// for its first), or the error, for the queue `gen` (`AppRig::queue_gen`) it was asked for.
     Queue { gen: u64, playlist_id: String, asked: Option<String>, result: Result<QueueWindow, String> },
-    /// "More from": the channel's name and its page from the card's menu (None: none).
-    MoreFrom(String, Option<String>),
+    /// "More from": its request's number, the channel's name and its page from the card's menu
+    /// (None: none).
+    MoreFrom(u32, String, Option<String>),
     /// A playlist page's Shuffle: its first video from the whole playlist, or the error.
     ShuffleStart { playlist_id: String, result: Result<yt_core::playlist::RandomStart, String> },
     /// A block of the play queue's playlist loaded by position (a long playlist shuffled by
@@ -523,6 +526,8 @@ const REPLACE: [i32; 4] = [i32::MIN; 4];
 const REPLACE_AFTER_MS: u32 = 700;
 /// How often a restarted video that should come back paused is asked again while it plays.
 const RESTART_PAUSE_AGAIN_MS: u32 = 300;
+/// How long after a network failure the Library's YouTube part is asked for again.
+const LIBRARY_RETRY_MS: u32 = 30_000;
 
 pub struct AppRig {
     /// Video window: where it is going, where it is (animated), what was last applied.
@@ -585,6 +590,9 @@ pub struct AppRig {
     refused_at: u32,
     pub player: Player,
     sb: yt_core::ext::sponsorblock::SkipTracker,
+    /// The same for the segments a jump is offered for ("Ask"): one lying over a sponsor that is
+    /// skipped must not hide it.
+    sb_ask: yt_core::ext::sponsorblock::SkipTracker,
     /// A jump the user may take with OK ("Ask" action): (target ms, label, offered until ms).
     pub sb_offer: Option<(u64, String, u64)>,
     /// Where the playback was when the offer came (a seek back before it withdraws it).
@@ -613,7 +621,24 @@ pub struct AppRig {
     /// the viewer left the player).
     stopped_ms: Option<u32>,
     /// The last video a phone started ("no watch history for videos started from the phone").
-    pub phone_video: Option<String>,
+    phone_video: Option<String>,
+    /// A phone asked for the next Play of this video.
+    pub pending_phone: Option<String>,
+    /// Another account came while the full-screen player was open: its page is to close.
+    pub close_player: bool,
+    /// The page on top (set by the frame loop each frame), and the "More from" lookup on its way
+    /// with the page it was asked on: its answer opens nothing once the viewer went elsewhere.
+    pub page_top: Option<plx_machine::machine::EntryId>,
+    more_from: Option<(u32, Option<plx_machine::machine::EntryId>)>,
+    /// The viewer picked a speed for this playback: the channel's remembered one stays out of it.
+    speed_picked: bool,
+    /// The Library's YouTube part failed for the network while the lists on this TV show (when,
+    /// app time): it is asked for again.
+    library_failed: Option<u32>,
+    /// The search words suggestions were last asked for, and the number of that request: an
+    /// older one's answer is dropped.
+    suggest_for: String,
+    suggest_seq: Arc<std::sync::atomic::AtomicU64>,
     /// Engine B refused a speed change this run: videos wanting a speed other than 1x go to the
     /// system player.
     feed_no_rate: bool,
@@ -707,9 +732,9 @@ pub struct AppRig {
     /// Bumped for every new play queue: windows loaded for an earlier one (the same playlist
     /// opened again) are dropped, so one walk loads it.
     queue_gen: u64,
-    /// The first video of the playlist being walked (from its first window): a window that
-    /// brings it back went round the end of the list.
-    queue_first: Option<String>,
+    /// The first videos of the playlist being walked (`yt_core::playlist::head`): a window that
+    /// brings them back went round the end of the list.
+    queue_first: Vec<String>,
     /// Windows loaded in this walk (a stop for a list that never ends its tokens).
     queue_windows: u32,
     /// A playlist page's Shuffle waiting for its first video (`YtFx::ShufflePlaylist`): the page
@@ -769,6 +794,7 @@ impl AppRig {
             refused_at: 0,
             player: Player::new(),
             sb: Default::default(),
+            sb_ask: Default::default(),
             sb_offer: None,
             sb_offer_at: 0,
             sb_offer_shown: 0,
@@ -811,6 +837,14 @@ impl AppRig {
             last_key_ms: 0,
             stopped_ms: None,
             phone_video: None,
+            pending_phone: None,
+            close_player: false,
+            page_top: None,
+            more_from: None,
+            speed_picked: false,
+            library_failed: None,
+            suggest_for: String::new(),
+            suggest_seq: Default::default(),
             pending_private: None,
             private_video: None,
             library_page: None,
@@ -822,7 +856,7 @@ impl AppRig {
             queue_from: None,
             queue_panel_for: String::new(),
             queue_gen: 0,
-            queue_first: None,
+            queue_first: Vec::new(),
             queue_windows: 0,
             shuffle_pending: None,
         };
@@ -859,6 +893,7 @@ impl AppRig {
     /// Re-reads the account list (cheap: one small JSON file).
     pub fn refresh_accounts(&mut self) {
         let (list, current) = yt_core::accounts::list_and_current().unwrap_or_default();
+        yt_core::bell_channels::set_account(current.as_ref().map_or("", |c| c.id.as_str()));
         self.store.accounts = list
             .iter()
             .map(|a| crate::store::AccountRow { id: a.id.clone(), name: a.name.clone(), current: current.as_ref().is_some_and(|c| c.id == a.id), kids: a.is_kids(), avatar: a.avatar.clone() })
@@ -877,6 +912,7 @@ impl AppRig {
         // Another account's history: read again with Home.
         self.store.set_continue_history(None);
         self.library_page = None;
+        self.library_failed = None;
         self.feeds_epoch += 1;
         self.local_feeds();
     }
@@ -888,6 +924,15 @@ impl AppRig {
         // The last account's video does not play on in the mini player for the next one (a kids
         // profile above all).
         self.mini_close();
+        // Nor full screen: its page closes too (the frame loop does it).
+        if self.player.active() {
+            self.stop_video();
+            self.close_player = true;
+        }
+        self.new_queue(None);
+        self.decoder_restart = None;
+        self.system_restart = None;
+        self.more_from = None;
         self.clear_feeds();
         reset_session();
         self.account_epoch += 1;
@@ -1049,6 +1094,9 @@ impl AppRig {
     /// Saves the settings, with the global subtitle state in place of a channel's remembered one
     /// ("Subtitles per channel" applies that only while the channel's video plays).
     pub fn save_settings(&self) {
+        if restoring() {
+            return;
+        }
         match &self.subs_global {
             Some((on, lang)) => {
                 let mut s = self.store.settings.clone();
@@ -1175,7 +1223,7 @@ impl AppRig {
     fn new_queue(&mut self, q: Option<crate::play_queue::PlayQueue>) {
         self.store.play_queue = q;
         self.queue_gen += 1;
-        self.queue_first = None;
+        self.queue_first.clear();
         self.queue_windows = 0;
     }
 
@@ -1212,13 +1260,13 @@ impl AppRig {
         }
         let start = asked.is_none();
         if start {
-            self.queue_first = w.items.first().map(|i| i.id.clone());
+            self.queue_first = yt_core::playlist::head(&w.items);
         }
         // Past its end a finite list starts over with its first video, with new tokens each time
         // (a short album list repeats in every window): the walk ends there, at an empty window,
         // or at a token that names itself. Windows of videos known already (a page scrolled far
         // seeded them) do not end it.
-        let round = !start && !q.infinite && self.queue_first.as_ref().is_some_and(|f| w.items.iter().any(|i| i.id == *f));
+        let round = !start && !q.infinite && yt_core::playlist::starts_over(&self.queue_first, &w.items);
         let empty = w.items.is_empty();
         q.add_items(w.items, Some(&current), seed);
         self.queue_windows += 1;
@@ -1314,9 +1362,22 @@ impl AppRig {
         }
         let failed = std::mem::take(&mut self.net_failed);
         for (key, to) in failed {
+            // The Library keeps showing the lists on this TV: its page has no error to go by.
+            if let Some(at) = self.library_failed.filter(|_| key == FeedKey::Section(Section::Library)) {
+                if now_ms.wrapping_sub(at) >= LIBRARY_RETRY_MS && self.store.feed(&key).is_some_and(|f| !f.loading) {
+                    crate::log("library: loading YouTube's part again after a network failure");
+                    self.library_failed = None;
+                    self.store.mark_loading(&key);
+                    let epoch = self.feeds_epoch;
+                    self.spawn(to, "feed", move |s| load_page(s, epoch, &key, None));
+                } else {
+                    self.net_failed.push((key, to));
+                }
+                continue;
+            }
             let Some(due) = self.store.feed(&key).map(|f| f.retry_due(now_ms)) else { continue };
             if due {
-                crate::log(&format!("feed {key:?}: loading again after a network failure"));
+                crate::log(&format!("feed {}: loading again after a network failure", key.log_name()));
                 self.store.mark_loading(&key);
                 if key == FeedKey::Section(Section::Home) {
                     self.fetch_continue_history(to);
@@ -1348,6 +1409,10 @@ impl AppRig {
         if self.store.cards(&key).iter().any(|c| c.item.id == id) {
             self.subs_restore = None;
             self.store.subs_seek = (self.store.subs_seek.0.wrapping_add(1), id);
+            return;
+        }
+        // A next page is on its way already: its answer goes on from here.
+        if self.store.feed(&key).is_some_and(|f| f.loading) {
             return;
         }
         let next = self.store.feed(&key).and_then(|f| f.continuation.clone());
@@ -1718,9 +1783,9 @@ impl AppRig {
                 let retry = !v.is_empty() && self.played.as_deref() == Some(v.as_str()) && self.error_retried.as_deref() != Some(v.as_str());
                 if retry && self.system_restart.is_none() && self.decoder_restart.is_none() {
                     crate::log(&format!("playback error at {} ms ({e}): restarting {v} once", self.player_view.position_ms));
-                    self.played = None;
                     self.error_retried = Some(v.clone());
-                    self.restart_here(&v);
+                    self.restart_here(&v); // saves the position: `played` still says it counts
+                    self.played = None;
                     self.system_restart = Some((v, self.current_playlist.clone()));
                 }
             }
@@ -1800,7 +1865,7 @@ impl AppRig {
             }
         }
         let v = &self.player_view;
-        if !v.video_id.is_empty() && !v.author.is_empty() && self.channel_speed_for != v.video_id && matches!(v.phase, Phase::Loading | Phase::Playing | Phase::Paused) {
+        if !self.speed_picked && !v.video_id.is_empty() && !v.author.is_empty() && self.channel_speed_for != v.video_id && matches!(v.phase, Phase::Loading | Phase::Playing | Phase::Paused) {
             self.channel_speed_for = v.video_id.clone();
             let target = self.pending_rate.unwrap_or(if v.rate > 0.0 { v.rate } else { 1.0 });
             let s = &self.store.settings;
@@ -1847,35 +1912,39 @@ impl AppRig {
                     // playlists on this TV a failed YouTube part leaves those (no error page).
                     match failed {
                         Some(e) if self.store.local.lists.is_empty() || append => {
-                            crate::log(&format!("feed {key:?} failed: {e}"));
+                            crate::log(&format!("feed {} failed: {e}", key.log_name()));
+                            self.note_net_failure(&e, append, &key, addr.to);
                             self.store.fail(&key, e.clone(), now_ms);
                             out.push((addr, YtMsg::Failed(key, e)));
                             continue;
                         }
                         Some(e) => {
+                            // (With YouTube's part as last loaded, when it was.)
                             crate::log(&format!("library: YouTube's part failed ({e}); showing the playlists on this TV"));
-                            self.library_page = None;
+                            if self.note_net_failure(&e, append, &key, addr.to) {
+                                self.library_failed = Some(now_ms);
+                            }
+                            if let Some(p) = crate::net::classify(&e) {
+                                self.store.toast(crate::i18n::tr(p.title()), now_ms);
+                            }
                         }
                         None if append => {
                             let lib = self.library_page.get_or_insert_with(Default::default);
                             lib.shelves.extend(page.shelves);
                             lib.continuation = page.continuation;
                         }
-                        None => self.library_page = Some(page),
+                        None => {
+                            self.library_page = Some(page);
+                            self.library_failed = None;
+                        }
                     }
                     self.show_library();
                     out.push((addr, YtMsg::Loaded(key)));
                 }
                 Work::Page { key, page, append, failed, .. } => {
                     if let Some(e) = failed {
-                        crate::log(&format!("feed {key:?} failed: {e}"));
-                        if crate::net::classify(&e).is_some_and(crate::net::Problem::retries) && !append {
-                            self.net_failed.retain(|(k, _)| *k != key);
-                            self.net_failed.push((key.clone(), addr.to));
-                            if self.net_failed.len() > NET_RETRY_PAGES {
-                                self.net_failed.remove(0);
-                            }
-                        }
+                        crate::log(&format!("feed {} failed: {e}", key.log_name()));
+                        self.note_net_failure(&e, append, &key, addr.to);
                         // A page that stays on screen (a refresh or the next page that failed):
                         // the network trouble said in a line, not hidden.
                         if let Some(p) = crate::net::classify(&e).filter(|_| !self.store.cards(&key).is_empty()) {
@@ -1907,7 +1976,7 @@ impl AppRig {
                             self.home_loaded = Some((self.now_ms, addr.to));
                         }
                         self.store.apply(&key, page, append);
-                        crate::log(&format!("feed {key:?}: {} cards", self.store.cards(&key).len()));
+                        crate::log(&format!("feed {}: {} cards", key.log_name(), self.store.cards(&key).len()));
                         let n = self.store.cards(&key).len();
                         // A next page that added nothing (all of it hidden by the filters, as a
                         // channel's Shorts when Shorts are hidden) is followed by the next one at
@@ -1932,7 +2001,7 @@ impl AppRig {
                     Ok((items, next)) => {
                         let got = items.len();
                         let added = self.store.apply_shelf(&key, row, &token, items, next.clone());
-                        crate::log(&format!("feed {key:?} row {row}: +{} cards (of {got})", added.len()));
+                        crate::log(&format!("feed {} row {row}: +{} cards (of {got})", key.log_name(), added.len()));
                         // A part that added nothing (all of it hidden by the filters, or already
                         // in the row) is followed by the next one at once, a few times: nothing
                         // else would ask, and the row would stay as short as it was (2026-12-19:
@@ -1950,16 +2019,22 @@ impl AppRig {
                         out.push((addr, YtMsg::Loaded(key)));
                     }
                     Err(e) => {
-                        crate::log(&format!("feed {key:?} row {row} more failed: {e}"));
+                        crate::log(&format!("feed {} row {row} more failed: {e}", key.log_name()));
                         self.store.fail_shelf(&key, row, &token);
                     }
                 },
-                Work::Toast { msg, accounts_changed, restored } => {
+                Work::Toast { msg, accounts_changed, restored, undo } => {
                     self.store.toast(msg, now_ms);
                     if restored {
                         self.reload_restored();
+                        RESTORING.store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if let Some((epoch, undo)) = undo.filter(|(epoch, _)| *epoch == self.account_epoch) {
+                        crate::log(&format!("action failed: what the screen showed of it is taken back ({epoch})"));
+                        self.undo(undo);
                     }
                     self.refresh_groups();
+                    self.refresh_accounts();
                     if accounts_changed {
                         self.account_changed();
                     }
@@ -1968,16 +2043,17 @@ impl AppRig {
                 Work::Comments { video_id, page, append } => {
                     let c = self.store.comments.entry(video_id).or_default();
                     match page {
-                        Some(p) => {
+                        Ok(p) => {
                             if append {
                                 c.items.extend(p.comments);
                             } else {
                                 c.items = p.comments;
+                                c.gen = c.gen.wrapping_add(1);
                             }
                             c.next = p.next;
                             c.error = None;
                         }
-                        None => c.error = Some("Couldn't load comments".into()),
+                        Err(e) => c.error = Some(e),
                     }
                     c.loading = false;
                     out.push((addr, YtMsg::Comments));
@@ -2036,16 +2112,25 @@ impl AppRig {
                 }
                 Work::Queue { gen, playlist_id, asked, result } => self.queue_window(gen, playlist_id, asked, result),
                 Work::QueueBlock { gen, playlist_id, block, result } => self.queue_block(gen, playlist_id, block, result),
-                Work::MoreFrom(channel, id) => out.push((addr, YtMsg::MoreFrom(channel, id))),
+                Work::MoreFrom(seq, channel, id) => {
+                    if self.more_from.take_if(|(s, _)| *s == seq).is_some_and(|(_, top)| top == self.page_top) {
+                        if id.is_some() {
+                            self.pause_under_page();
+                        }
+                        out.push((addr, YtMsg::MoreFrom(channel, id)));
+                    }
+                }
                 Work::ShuffleStart { playlist_id, result } => {
                     if let Err(e) = &result {
                         crate::log(&format!("shuffle {playlist_id}: {e}"));
                     }
                     out.push((addr, YtMsg::ShuffleStart(playlist_id, result.ok())));
                 }
-                Work::Suggestions(s) => {
-                    self.store.suggestions = s;
-                    out.push((addr, YtMsg::Suggestions));
+                Work::Suggestions(seq, s) => {
+                    if seq == self.suggest_seq.load(std::sync::atomic::Ordering::SeqCst) {
+                        self.store.suggestions = s;
+                        out.push((addr, YtMsg::Suggestions));
+                    }
                 }
                 Work::CopiedToTv(title, r) => {
                     let msg = match r {
@@ -2130,11 +2215,42 @@ impl AppRig {
         }
         // Only the categories acted on: a longer overlapping segment of a category that is off
         // must not hide one inside it.
+        // Those that are skipped come first, each kind with its own record: a longer one that is
+        // only offered must not hide a sponsor inside it either.
         let settings = &self.store.settings;
-        let Some(seg) = self.sb.check_where(&ex.segments, pos, |s| sb_action(settings, &s.category) != SbAction::Off).cloned() else { return };
+        let min = settings.sb_min_segment_ms as u64;
+        let skips = |s: &yt_core::ext::sponsorblock::Segment| matches!(sb_action(settings, &s.category), SbAction::Skip | SbAction::SkipWithToast);
+        let mut found = self.sb.check_where(&ex.segments, pos, skips).cloned();
+        let in_skip = ex.segments.iter().any(|s| s.is_ranged() && s.duration_ms() >= min && s.start_ms <= pos && pos < s.end_ms && skips(s));
+        if found.is_none() && !in_skip {
+            found = self.sb_ask.check_where(&ex.segments, pos, |s| sb_action(settings, &s.category) == SbAction::Ask).cloned();
+        }
+        let Some(seg) = found else { return };
         let effects = crate::playback_rules::sb_segment(sb_action(&self.store.settings, &seg.category), &seg);
         self.sb_apply(effects, now_ms);
         self.sb.mark_done(&seg);
+        self.sb_ask.mark_done(&seg);
+    }
+
+    /// The playing video's SponsorBlock segments, asked for part way into it.
+    fn load_segments(&mut self) {
+        let v = self.player_view.video_id.clone();
+        if v.is_empty() || self.player_view.phase == Phase::Idle || !self.raw_extras.segments.is_empty() {
+            return;
+        }
+        let status = self.player.status.clone();
+        let _ = plx_base::task::spawn("sponsorblock", move || {
+            match crate::player::ext().segments(&v, &yt_core::ext::sponsorblock::Category::ALL) {
+                Ok(segments) => {
+                    let mut s = status.lock().unwrap();
+                    if s.video_id == v {
+                        s.extras = Arc::new(crate::player::Extras { segments, ..(*s.extras).clone() });
+                    }
+                }
+                Err(e) => crate::log(&format!("sponsorblock: {e:#}")),
+            }
+            plx_machine::present::wake_from_worker();
+        });
     }
 
     fn sb_apply(&mut self, effects: Vec<crate::playback_rules::SbEffect>, now_ms: u32) {
@@ -2565,9 +2681,129 @@ impl AppRig {
 
     /// `video_id` is about to start again where it is: a video played without history stays so,
     /// also when its player is idle meanwhile (stopped for a screen saver).
-    fn keep_private(&mut self, video_id: &str) {
+    /// One a phone started stays the phone's too.
+    pub fn keep_origin(&mut self, video_id: &str) {
         if self.private_video.as_deref() == Some(video_id) {
             self.pending_private = Some(video_id.to_string());
+        }
+        if self.phone_video.as_deref() == Some(video_id) {
+            self.pending_phone = Some(video_id.to_string());
+        }
+    }
+
+    /// The phone's own queue (no playlist of YouTube's) becomes the play queue.
+    pub fn phone_queue(&mut self, videos: Vec<String>) {
+        self.set_queue(self.queue_from.unwrap_or(MachineId::Nav), crate::play_queue::PlayQueue::playlist(None, String::new(), videos));
+    }
+
+    /// The phone's Next (`next`) or Previous: the video to play, as the player's own buttons pick
+    /// it; None, with a word about it, when there is none (or nothing plays).
+    pub fn phone_step(&mut self, next: bool) -> Option<(String, Option<String>)> {
+        use crate::next_up::EndAction;
+        let current = self.player_view.video_id.clone();
+        if !self.player.active() || current.is_empty() {
+            return None;
+        }
+        if !next {
+            let v = crate::screens::player::previous_video(&self.store, &self.player_view, &current);
+            if v.is_none() {
+                self.store.toast("This is the first video", self.now_ms);
+            }
+            return v;
+        }
+        match crate::screens::player::next_action(&self.store, &self.player_view, &current, self.now_ms) {
+            EndAction::Queued(v) => {
+                self.queue_resume(current);
+                return Some((v, None));
+            }
+            EndAction::Go(v, pl) => return Some((v, pl)),
+            EndAction::Shuffled(order, v, pl) => {
+                self.set_queue_order(order);
+                return Some((v, pl));
+            }
+            EndAction::Replay | EndAction::Stay | EndAction::Close => {}
+        }
+        // Not a playlist: the list the video was opened from.
+        let v = self.store.play_queue.as_ref().filter(|q| !q.playlist && q.contains(&current)).and_then(|q| q.step(&current, 1, false).map(|v| (v.clone(), q.playlist_id.clone())));
+        if v.is_none() {
+            self.store.toast("This is the last video", self.now_ms);
+        }
+        v
+    }
+
+    /// Another video in the mini player's window.
+    pub fn mini_play(&mut self, video_id: String, playlist: Option<String>) {
+        self.stop_video();
+        self.mini.ended_handled = false;
+        crate::screens::player::note_played(&video_id);
+        self.start_video(MachineId::Nav, video_id, playlist);
+    }
+
+    /// A page is about to cover the playing full-screen video: paused, not left playing unseen.
+    pub fn pause_under_page(&mut self) {
+        if !self.mini.on && self.player_view.phase == Phase::Playing {
+            self.viewer_toggle_pause();
+        }
+    }
+
+    /// The speed in force, or the one picked for a video still loading.
+    pub fn speed_now(&self) -> f32 {
+        self.pending_rate.unwrap_or(if self.player_view.rate > 0.0 { self.player_view.rate } else { 1.0 })
+    }
+
+    /// The viewer picked a speed: at once, or as soon as the video plays.
+    pub fn set_speed(&mut self, rate: f32) {
+        self.speed_picked = true;
+        if matches!(self.player_view.phase, Phase::Playing | Phase::Paused) {
+            self.pending_rate = None;
+            self.player.set_rate(rate);
+        } else {
+            self.pending_rate = Some(rate);
+        }
+    }
+
+    /// A first page that failed for the network is asked for again later; whether it will be.
+    fn note_net_failure(&mut self, e: &str, append: bool, key: &FeedKey, to: MachineId) -> bool {
+        if append || !crate::net::classify(e).is_some_and(crate::net::Problem::retries) {
+            return false;
+        }
+        self.net_failed.retain(|(k, _)| k != key);
+        self.net_failed.push((key.clone(), to));
+        if self.net_failed.len() > NET_RETRY_PAGES {
+            self.net_failed.remove(0);
+        }
+        true
+    }
+
+    /// An action YouTube did not take: the state shown for it goes back to what it was, unless it
+    /// was changed again since.
+    fn undo(&mut self, u: Undo) {
+        fn back<V: PartialEq>(m: &mut std::collections::HashMap<String, V>, k: String, set: V, was: Option<V>) {
+            if m.get(&k) == Some(&set) {
+                match was {
+                    Some(v) => m.insert(k, v),
+                    None => m.remove(&k),
+                };
+            }
+        }
+        match u {
+            Undo::Subscribed { id, set, was } => back(&mut self.store.subscribed, id, set, was),
+            Undo::Rated { id, set, was } => back(&mut self.store.rated, id, set, was),
+            Undo::Playlist { playlist_id, video_id, set } => {
+                if let Some(o) = self.store.playlist_options.get_mut(&video_id).and_then(|l| l.iter_mut().find(|o| o.playlist_id == playlist_id)) {
+                    if o.contains == set {
+                        o.contains = !set;
+                    }
+                }
+            }
+            Undo::Bell { id, name, set, was, listed } => {
+                if self.store.bell.get(&id) == Some(&set) {
+                    if let Err(e) = yt_core::bell_channels::set(&id, &name, listed) {
+                        crate::log(&format!("bell channels: {e:#}"));
+                    }
+                }
+                back(&mut self.store.bell, id, set, was);
+            }
         }
     }
 
@@ -2594,9 +2830,12 @@ impl AppRig {
     /// was taken back has no pipeline to tell: the restart is told how to come back.
     pub fn phone_pause(&mut self, want_play: bool) {
         let view = &self.player_view;
-        let waiting = self.decoder_restart.as_ref().map(|(v, _)| v.clone()).filter(|v| crate::mini::phone_tells_restart(self.mini.on, *v == view.video_id, matches!(view.phase, Phase::Failed(_))));
+        // (Stopped for a screen saver its player is idle, not failed.)
+        let over = matches!(view.phase, Phase::Failed(_)) || self.saver_released;
+        let waiting = self.decoder_restart.as_ref().map(|(v, _)| v.clone()).filter(|v| crate::mini::phone_tells_restart(true, *v == view.video_id, over));
         if let Some(v) = waiting {
-            let paused = crate::mini::restart_paused_after(want_play, self.mini.on, self.restart_paused.is_some());
+            // (A Play over the saver is the viewer wanting it to play once the saver is gone.)
+            let paused = !(want_play && self.saver_released) && crate::mini::restart_paused_after(want_play, self.mini.on, self.restart_paused.is_some());
             (self.restart_paused, self.restart_pause_at) = (paused.then_some(v), None);
             self.viewer_asked(!want_play);
             self.viewer_pause_ms = None; // nothing plays that a pause could be on its way to
@@ -2663,6 +2902,7 @@ impl AppRig {
             return;
         }
         crate::log("mini: close");
+        (self.restart_paused, self.restart_pause_at) = (None, None);
         self.stop_video();
         self.set_mini(false);
         // Not eased: the window is gone, and the next video's starts full screen.
@@ -2675,14 +2915,14 @@ impl AppRig {
     /// loaded them all again before the picture was back.
     pub fn restart_in_page(&mut self, video_id: String, playlist: Option<String>) {
         let from = self.queue_from.unwrap_or(MachineId::Nav);
-        self.keep_private(&video_id);
+        self.keep_origin(&video_id);
         self.start_video(from, video_id, playlist);
     }
 
     /// The video in the mini player starts again (another engine, after an error or the decoder
     /// taken back; `pending_start` says where) and stays in the window.
     pub fn mini_restart(&mut self, video_id: String, playlist: Option<String>) {
-        self.keep_private(&video_id);
+        self.keep_origin(&video_id);
         self.stop_video();
         self.mini.ended_handled = false;
         self.start_video(MachineId::Nav, video_id, playlist);
@@ -2691,10 +2931,16 @@ impl AppRig {
     /// Play / pause on the mini player; on a video that has ended, it plays again.
     pub fn mini_toggle_pause(&mut self) {
         self.mini.touched_ms = self.now_ms;
+        self.viewer_play_pause();
+    }
+
+    /// Play / pause where no player page takes the key; a video that has ended plays again.
+    pub fn viewer_play_pause(&mut self) {
         if self.player_view.phase == Phase::Ended && !self.player_view.video_id.is_empty() {
             let (video_id, playlist) = (self.player_view.video_id.clone(), self.current_playlist.clone());
+            let from = if self.mini.on { MachineId::Nav } else { self.queue_from.unwrap_or(MachineId::Nav) };
             self.pending_start = Some((video_id.clone(), 0));
-            self.start_video(MachineId::Nav, video_id, playlist);
+            self.start_video(from, video_id, playlist);
         } else {
             self.viewer_toggle_pause();
         }
@@ -2785,9 +3031,7 @@ impl AppRig {
             }
         };
         crate::log(&format!("mini: next {next}"));
-        self.stop_video();
-        crate::screens::player::note_played(&next);
-        self.start_video(MachineId::Nav, next, playlist);
+        self.mini_play(next, playlist);
     }
 
     /// Starts `video_id` in the player (`from`: the machine its queue loads answer to).
@@ -2819,6 +3063,13 @@ impl AppRig {
         } else if !again {
             self.private_video = None;
         }
+        // Started by a phone: only what the phone asked for, not the same video opened later here.
+        if self.pending_phone.take().as_deref() == Some(video_id.as_str()) {
+            self.phone_video = Some(video_id.clone());
+        } else if !again {
+            self.phone_video = None;
+        }
+        self.speed_picked = false;
         let audio_only = self.audio_only_pick.unwrap_or(self.store.settings.audio_only);
         self.audio_only_video = audio_only.then(|| video_id.clone());
         let s = &self.store.settings;
@@ -2855,6 +3106,8 @@ impl AppRig {
         };
         self.sb = yt_core::ext::sponsorblock::SkipTracker::new(!s.sb_skip_once);
         self.sb.min_duration_ms = s.sb_min_segment_ms as u64;
+        self.sb_ask = yt_core::ext::sponsorblock::SkipTracker::new(!s.sb_skip_once);
+        self.sb_ask.min_duration_ms = s.sb_min_segment_ms as u64;
         self.sb_offer = None;
         self.highlight_for.clear();
         let memory = yt_core::memory::PlayerMemory::load();
@@ -2907,6 +3160,8 @@ impl AppRig {
     /// The video starts again in place (another quality or audio track, a retry): from where it
     /// is, at the speed it plays at, whatever the speed settings remember.
     fn restart_here(&mut self, video_id: &str) {
+        // (The app may be closed before it plays again.)
+        self.save_position();
         let v = &self.player_view;
         self.pending_start = Some((video_id.to_string(), v.position_ms));
         let rate = self.pending_rate.unwrap_or(v.rate);
@@ -2916,6 +3171,9 @@ impl AppRig {
 
     /// Remembers where the playing video is, for resuming it and for its card's progress.
     fn save_position(&mut self) {
+        if restoring() {
+            return;
+        }
         let v = &self.player_view;
         // Only a video that really played reports where it is (a BACK while resolving would
         // otherwise store 0 over the resume point).
@@ -2926,6 +3184,18 @@ impl AppRig {
             && !self.player.status.lock().unwrap().start_seek_pending();
         if crate::playback_rules::keeps_position(&v.video_id, v.duration_ms, played, v.live, self.store.settings.resume_live, self.history_for(&v.video_id)) {
             let mut m = yt_core::memory::PlayerMemory::load();
+            if v.live && v.live_edge_ms > 0 {
+                // A live stream (its time, no length): only a place clearly behind live is one to
+                // come back to. Left at live, an older place is forgotten.
+                match crate::playback_rules::live_place(v.position_ms, v.live_edge_ms) {
+                    Some(secs) => m.set_position(&v.video_id, secs, 0),
+                    None if m.position(&v.video_id).is_some_and(|s| s > 0) => m.set_position(&v.video_id, 0, 0),
+                    None => return,
+                }
+                let _ = m.save();
+                self.store.resume = m;
+                return;
+            }
             m.set_position(&v.video_id, v.position_ms / 1000, v.duration_ms / 1000);
             // Its card, for "Continue watching": the one it was started from, or one
             // made from what the player knows (an autoplay pick, a phone's video).
@@ -2986,8 +3256,9 @@ pub fn sb_action(s: &Settings, c: &yt_core::ext::sponsorblock::Category) -> crat
     }
 }
 
-/// Worker: performs a user action; returns the message to show and whether accounts changed.
-fn run_action(session: &Mutex<Option<yt_core::session::Session>>, a: &UserAction) -> (String, bool) {
+/// Worker: performs a user action; returns the message to show and whether the account in use
+/// changed. `failed`: YouTube did not take it.
+fn run_action(session: &Mutex<Option<yt_core::session::Session>>, a: &UserAction, failed: &mut bool) -> (String, bool) {
     use yt_core::actions::Rating;
     let r = match a {
         UserAction::Rate(v, rating) => with_session(session, |s| s.rate(v, *rating)).map(|_| {
@@ -3072,6 +3343,7 @@ fn run_action(session: &Mutex<Option<yt_core::session::Session>>, a: &UserAction
         UserAction::Menu(m) => with_session(session, |s| s.run_menu_action(m)).map(|ok| if ok { "Done".to_string() } else { "Not available".to_string() }),
         UserAction::AddToGroup { group_id, channel_id, title, icon } => (|| {
             use yt_core::channel_groups::{ChannelRef, Store};
+            let _one = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
             let mut st = Store::load();
             let gid = match group_id {
                 Some(g) => g.clone(),
@@ -3085,34 +3357,44 @@ fn run_action(session: &Mutex<Option<yt_core::session::Session>>, a: &UserAction
             Ok::<_, anyhow::Error>("Added to group".to_string())
         })(),
         UserAction::RemoveGroup(id) => (|| {
+            let _one = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
             let mut st = yt_core::channel_groups::Store::load();
             st.remove(id);
             st.save()?;
             Ok::<_, anyhow::Error>("Group removed".to_string())
         })(),
         UserAction::RenameGroup(id, title) => (|| {
+            let _one = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
             let mut st = yt_core::channel_groups::Store::load();
             st.rename(id, title);
             st.save()?;
             Ok::<_, anyhow::Error>(crate::i18n::tr("Renamed to \u{201C}{}\u{201D}").replace("{}", title))
         })(),
         UserAction::ImportGroups => (|| {
-            let mut st = yt_core::channel_groups::Store::load();
-            let (mut groups, mut chans, mut files) = (0, 0, 0);
+            // The files first: a USB drive may be slow, and the groups are held only to add to.
+            let mut found = Vec::new();
             for dir in yt_core::backup::usb_dirs() {
                 for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
                     let p = e.path();
                     if p.extension().is_some_and(|x| x == "json" || x == "txt") {
                         if let Ok((_, gs)) = yt_core::channel_groups::import_file(&p) {
-                            let (g, c) = st.merge(gs);
-                            groups += g;
-                            chans += c;
-                            files += 1;
+                            found.push(gs);
                         }
                     }
                 }
             }
-            st.save()?;
+            let files = found.len();
+            let (mut groups, mut chans) = (0, 0);
+            if files > 0 {
+                let _one = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = yt_core::channel_groups::Store::load();
+                for gs in found {
+                    let (g, c) = st.merge(gs);
+                    groups += g;
+                    chans += c;
+                }
+                st.save()?;
+            }
             Ok::<_, anyhow::Error>(if files == 0 {
                 "No NewPipe / Grayjay / PocketTube export found on USB".to_string()
             } else {
@@ -3153,8 +3435,10 @@ fn run_action(session: &Mutex<Option<yt_core::session::Session>>, a: &UserAction
             }
         }
         UserAction::RemoveAccount(id) => {
+            // Another one than the account in use: nothing on screen is its.
+            let in_use = yt_core::accounts::current().ok().flatten().is_none_or(|c| c.id == *id);
             return match yt_core::accounts::remove(id) {
-                Ok(_) => ("Account removed".into(), true),
+                Ok(_) => ("Account removed".into(), in_use),
                 Err(e) => (crate::i18n::tr("Couldn't remove: {}").replace("{}", &e.to_string()), false),
             }
         }
@@ -3162,6 +3446,7 @@ fn run_action(session: &Mutex<Option<yt_core::session::Session>>, a: &UserAction
     match r {
         Ok(m) => (m, false),
         Err(e) => {
+            *failed = true;
             // The action's kind only: its fields can be long (bell choices, playlists).
             let dbg = format!("{a:?}");
             let kind = dbg.split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default();
@@ -3181,9 +3466,34 @@ pub fn video_count(n: usize) -> String {
     }
 }
 
+/// One change of the channel groups' file at a time: two at once each read it before the other
+/// wrote, and one of them was lost.
+static GROUPS: Mutex<()> = Mutex::new(());
+
+/// A backup is being written over the app's files: nothing the app still holds in memory is
+/// saved over it until it is read again (`AppRig::reload_restored`).
+static RESTORING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn restoring() -> bool {
+    RESTORING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// What an action that failed has to put back ([`AppRig::undo`]): what it had set, and what was
+/// there before.
+enum Undo {
+    Subscribed { id: String, set: bool, was: Option<bool> },
+    Rated { id: String, set: yt_core::watch::LikeStatus, was: Option<yt_core::watch::LikeStatus> },
+    Playlist { playlist_id: String, video_id: String, set: bool },
+    /// `listed`: the channel was in the Notifications section's list.
+    Bell { id: String, name: String, set: String, was: Option<String>, listed: bool },
+}
+
 /// Saves the playlists on this TV off the main thread. Saves may finish out of order: an older
 /// copy never overwrites a newer one.
 fn save_local(st: yt_core::local_playlists::Store) {
+    if restoring() {
+        return;
+    }
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static WRITTEN: Mutex<u64> = Mutex::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -3204,6 +3514,9 @@ fn save_local(st: yt_core::local_playlists::Store) {
 /// Keeps the "Play next" queue for the next run (an empty queue forgets it), off the main thread
 /// and newest copy last, like [`save_local`].
 fn save_queue(q: Vec<yt_core::local_playlists::Video>) {
+    if restoring() {
+        return;
+    }
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static WRITTEN: Mutex<u64> = Mutex::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -3224,7 +3537,11 @@ fn playlist_videos(s: &mut yt_core::session::Session, browse_id: &str) -> anyhow
     use yt_core::local_playlists::{Video, MAX_ITEMS};
     use yt_core::model::ItemKind;
     let mut out: Vec<Video> = Vec::new();
-    let mut page = s.browse(browse_id, None)?;
+    // (A playlist's own page stops at 15 videos: the rest comes through the playlist panel.)
+    let mut page = match browse_id.strip_prefix("VL") {
+        Some(id) => s.playlist_page(id)?,
+        None => s.browse(browse_id, None)?,
+    };
     // A bound on the pages read, should YouTube keep answering with more.
     for _ in 0..200 {
         let mut shelf_token = None;
@@ -3246,6 +3563,7 @@ fn playlist_videos(s: &mut yt_core::session::Session, browse_id: &str) -> anyhow
             break;
         }
         page = match (page.continuation.clone(), shelf_token) {
+            (Some(c), _) if yt_core::playlist::is_panel_token(&c) => s.playlist_page_more(&c)?,
             (Some(c), _) => s.more("browse", &c)?,
             (None, Some(t)) => {
                 let (items, next) = s.shelf_more("browse", &t)?;
@@ -3330,8 +3648,37 @@ fn local_subscriptions(http: &reqwest::blocking::Client) -> anyhow::Result<yt_co
     yt_core::channel_groups::group_feed(http, &group, yt_core::channel_groups::FeedCache::global())
 }
 
+/// The pages that need no account (RSS feeds, YouTube Kids' home): fetched without holding the
+/// session, whose lock a video about to start waits for. None: not one of them.
+fn load_public_page(session: &Mutex<Option<yt_core::session::Session>>, key: &FeedKey, first: bool) -> Option<anyhow::Result<yt_core::model::Page>> {
+    let kids = *key == FeedKey::Section(Section::Kids);
+    if !kids && !(first && matches!(key, FeedKey::Group(_) | FeedKey::Section(Section::Subscriptions | Section::Notifications))) {
+        return None;
+    }
+    let (http, signed_in) = match with_session(session, |s| Ok((s.http.clone(), s.signed_in()))) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    match key {
+        FeedKey::Section(Section::Kids) => Some(yt_core::kids::home(&http)),
+        FeedKey::Group(id) => Some((|| {
+            let store = yt_core::channel_groups::Store::load();
+            let g = store.get(id).ok_or_else(|| anyhow::anyhow!("this group no longer exists"))?;
+            yt_core::channel_groups::group_feed(&http, g, yt_core::channel_groups::FeedCache::global())
+        })()),
+        // Signed out: the newest videos of the channels subscribed to on this TV (#68).
+        FeedKey::Section(Section::Subscriptions) if !signed_in => Some(local_subscriptions(&http)),
+        FeedKey::Section(Section::Notifications) if signed_in => Some(match with_session(session, |s| Ok(s.notifications_inbox())) {
+            Ok(Some(page)) => Ok(page),
+            Ok(None) => yt_core::notifications::rss_page(&http, &yt_core::bell_channels::ids()),
+            Err(e) => Err(e),
+        }),
+        _ => None,
+    }
+}
+
 fn load_page(session: &Mutex<Option<yt_core::session::Session>>, epoch: u64, key: &FeedKey, continuation: Option<String>) -> Work {
-    let r = with_session(session, |s| match (&continuation, key) {
+    let r = load_public_page(session, key, continuation.is_none()).unwrap_or_else(|| with_session(session, |s| match (&continuation, key) {
         // A YouTube Kids profile: the channel's page as YouTube Kids shows it (the sorted lists
         // come from the web client, unfiltered).
         (None, k) if k.channel_sort().is_some() && s.is_kids() => s.browse(k.channel_id().unwrap_or_default(), None),
@@ -3345,14 +3692,11 @@ fn load_page(session: &Mutex<Option<yt_core::session::Session>>, epoch: u64, key
         (c, FeedKey::Section(Section::Notifications)) => s.notifications(c.as_deref()),
         // One page each, no continuation.
         (_, FeedKey::Section(Section::Shorts)) => s.shorts(),
-        (_, FeedKey::Section(Section::Kids)) => yt_core::kids::home(&s.http),
         // A playlist's page goes on past YouTube's first 15 through the playlist panel.
         (Some(c), _) if yt_core::playlist::is_panel_token(c) => s.playlist_page_more(c),
         (Some(c), k) => s.more(k.endpoint(), c),
-        // Signed out: the channels of the local channel groups (#45), and the newest videos of
-        // those subscribed to on this TV (#68).
+        // Signed out: the channels of the local channel groups (#45).
         (None, FeedKey::Section(Section::Channels)) if !s.signed_in() => Ok(group_channels_page()),
-        (None, FeedKey::Section(Section::Subscriptions)) if !s.signed_in() => local_subscriptions(&s.http),
         // Signed out, History: the videos played on this TV (#69).
         (None, FeedKey::Section(Section::History)) if !s.signed_in() => Ok(local_history()),
         (None, FeedKey::Section(sec)) => s.browse(sec.browse_id(), None),
@@ -3362,12 +3706,9 @@ fn load_page(session: &Mutex<Option<yt_core::session::Session>>, epoch: u64, key
         (None, FeedKey::Related(_)) => Ok(Default::default()),
         // Playlists on this TV are built on the main thread (`AppRig::show_local`).
         (None, FeedKey::Local(_)) => Ok(Default::default()),
-        (None, FeedKey::Group(id)) => {
-            let store = yt_core::channel_groups::Store::load();
-            let g = store.get(id).ok_or_else(|| anyhow::anyhow!("this group no longer exists"))?;
-            yt_core::channel_groups::group_feed(&s.http, g, yt_core::channel_groups::FeedCache::global())
-        }
-    });
+        // Taken by `load_public_page`.
+        (None, FeedKey::Group(_)) => Ok(Default::default()),
+    }));
     // YouTube no longer orders search results by upload date: newest first is done here.
     let r = r.map(|mut page| {
         if let FeedKey::Search { params: Some(p), .. } = key {
@@ -3464,6 +3805,7 @@ impl Rig<YtHost> for AppRig {
             YtFx::Stop if self.mini.on => self.leave_stops = false,
             YtFx::Stop => {
                 self.leave_stops = false;
+                (self.restart_paused, self.restart_pause_at) = (None, None);
                 self.stop_video();
             }
             YtFx::Minimize => self.minimize(),
@@ -3488,18 +3830,20 @@ impl Rig<YtHost> for AppRig {
             YtFx::SeekTo(ms) => self.player.seek_to(ms),
             YtFx::JumpTo(ms) => {
                 let settings = &self.store.settings;
-                self.sb.chosen_where(&self.raw_extras.segments, ms, |s| sb_action(settings, &s.category) != crate::settings::SbAction::Off);
+                let ask = |s: &yt_core::ext::sponsorblock::Segment| sb_action(settings, &s.category) == crate::settings::SbAction::Ask;
+                self.sb.chosen_where(&self.raw_extras.segments, ms, |s| !ask(s) && sb_action(settings, &s.category) != crate::settings::SbAction::Off);
+                self.sb_ask.chosen_where(&self.raw_extras.segments, ms, ask);
                 // An offered skip of the segment left behind goes with it.
                 self.sb_offer = None;
                 self.player.seek_to(ms);
             }
             YtFx::SetSpeed(r) => {
-                self.player.set_rate(r);
+                self.set_speed(r);
                 self.remember_speed(r);
             }
             YtFx::ToggleSpeed => {
-                let r = crate::playback_rules::toggle_speed(self.player_view.rate, self.store.settings.toggle_speed);
-                self.player.set_rate(r);
+                let r = crate::playback_rules::toggle_speed(self.speed_now(), self.store.settings.toggle_speed);
+                self.set_speed(r);
                 self.store.toast(format!("{}: {r}x", crate::i18n::tr("Playback speed")), self.now_ms);
             }
             YtFx::SetQuality(h) => {
@@ -3518,7 +3862,7 @@ impl Rig<YtHost> for AppRig {
                 let v = self.player_view.video_id.clone();
                 // The chosen language becomes the preferred one (the original track: no preference).
                 let original = self.player_view.audio_tracks.iter().any(|x| x.0 == t && x.2);
-                self.store.settings.audio_language = if original { String::new() } else { t.split('.').next().unwrap_or("").to_string() };
+                self.store.settings.audio_language = if original { String::new() } else { crate::i18n::known_language(t.split('.').next().unwrap_or("")) };
                 self.save_settings();
                 if !v.is_empty() {
                     self.audio_choice = Some((v.clone(), t));
@@ -3546,7 +3890,22 @@ impl Rig<YtHost> for AppRig {
             YtFx::VideoRect(_) if self.mini.on => {}
             YtFx::VideoRect(r) => self.video_target = r.map_or([0.0, 0.0, 1920.0, 1080.0], |r| r.map(|v| v as f32)),
             YtFx::Suggest(prefix) => {
-                self.spawn(from, "suggest", move |s| Work::Suggestions(with_session(s, |s| s.suggestions(&prefix)).unwrap_or_default()));
+                use std::sync::atomic::Ordering::SeqCst;
+                let n = self.suggest_seq.fetch_add(1, SeqCst) + 1;
+                // What is listed stays while the words grow or shrink, not for other words.
+                let before = std::mem::replace(&mut self.suggest_for, prefix.clone());
+                if prefix.is_empty() || !(prefix.starts_with(&before) || before.starts_with(&prefix)) || before.is_empty() {
+                    self.store.suggestions.clear();
+                }
+                if prefix.is_empty() {
+                    return;
+                }
+                let latest = self.suggest_seq.clone();
+                self.spawn(from, "suggest", move |_| {
+                    // (More was typed before this one got its turn: nothing to ask.)
+                    let list = if latest.load(SeqCst) == n { yt_core::session::suggestions(&crate::player::ext().http, &prefix).unwrap_or_default() } else { Vec::new() };
+                    Work::Suggestions(n, list)
+                });
             }
             YtFx::SubsPosition(id) => {
                 if self.store.subs_position.as_deref() != Some(id.as_str()) {
@@ -3634,6 +3993,7 @@ impl Rig<YtHost> for AppRig {
                 let recommendations = crate::recommended::wanted(&self.store.settings);
                 let home_row_source = self.store.settings.home_row_source.clone();
                 let continue_row = self.store.settings.continue_watching_home;
+                let sponsorblock = self.store.settings.sponsorblock;
                 f(&mut self.store.settings);
                 self.save_settings();
                 yt_core::streams::set_fast_start(self.store.settings.fast_start);
@@ -3646,6 +4006,10 @@ impl Rig<YtHost> for AppRig {
                 if self.store.settings.continue_watching_home != continue_row {
                     self.store.refresh_continue_row();
                     self.fetch_continue_history(from);
+                }
+                // SponsorBlock switched on over a video that was started without it: its segments.
+                if !sponsorblock && self.store.settings.sponsorblock {
+                    self.load_segments();
                 }
                 // "Search history" switched off forgets the searches made so far. (Done here, not
                 // in the option's change: the settings screen runs that on copies.)
@@ -3732,8 +4096,11 @@ impl Rig<YtHost> for AppRig {
                 self.spawn(from, "copy", move |s| Work::CopiedToTv(title, with_session(s, |se| playlist_videos(se, &browse_id)).map_err(|e| format!("{e:#}"))));
             }
             YtFx::Act(action) => {
-                // Optimistic local state, so the UI reflects the action before YouTube's reads catch up.
+                // Optimistic local state, so the UI reflects the action before YouTube's reads catch
+                // up; put back if YouTube does not take it.
+                let mut undo = None;
                 match &action {
+                    UserAction::Restore => RESTORING.store(true, std::sync::atomic::Ordering::SeqCst),
                     // Playlists pinned before pins were kept per account belong to the one left (#71).
                     UserAction::SwitchAccount(_) | UserAction::UseAsGuest => {
                         let account = self.store.account_id();
@@ -3741,7 +4108,8 @@ impl Rig<YtHost> for AppRig {
                         self.save_settings();
                     }
                     UserAction::Subscribe { channel_id, subscribe } => {
-                        self.store.subscribed.insert(channel_id.clone(), *subscribe);
+                        let was = self.store.subscribed.insert(channel_id.clone(), *subscribe);
+                        undo = Some(Undo::Subscribed { id: channel_id.clone(), set: *subscribe, was });
                     }
                     UserAction::Bell { channel_id, name, on, .. } => {
                         if let Err(e) = yt_core::bell_channels::set(channel_id, name, *on) {
@@ -3751,10 +4119,12 @@ impl Rig<YtHost> for AppRig {
                     }
                     UserAction::BellChoice { channel_id, name, state, .. } => {
                         let all = state == yt_core::bell_channels::STATE_ALL;
+                        let listed = yt_core::bell_channels::contains(channel_id);
                         if let Err(e) = yt_core::bell_channels::set(channel_id, name, all) {
                             crate::log(&format!("bell channels: {e:#}"));
                         }
-                        self.store.bell.insert(channel_id.clone(), state.clone());
+                        let was = self.store.bell.insert(channel_id.clone(), state.clone());
+                        undo = Some(Undo::Bell { id: channel_id.clone(), name: name.clone(), set: state.clone(), was, listed });
                     }
                     // Taken out of a playlist or the history: the card leaves the page at once.
                     UserAction::Menu(m)
@@ -3774,19 +4144,25 @@ impl Rig<YtHost> for AppRig {
                             Rating::Dislike => LikeStatus::Dislike,
                             Rating::None => LikeStatus::None,
                         };
-                        self.store.rated.insert(video_id.clone(), s);
+                        let was = self.store.rated.insert(video_id.clone(), s);
+                        undo = Some(Undo::Rated { id: video_id.clone(), set: s, was });
                     }
                     UserAction::Playlist { playlist_id, video_id, add } => {
                         if let Some(o) = self.store.playlist_options.get_mut(video_id).and_then(|l| l.iter_mut().find(|o| &o.playlist_id == playlist_id)) {
+                            if o.contains != *add {
+                                undo = Some(Undo::Playlist { playlist_id: playlist_id.clone(), video_id: video_id.clone(), set: *add });
+                            }
                             o.contains = *add;
                         }
                     }
                     _ => {}
                 }
                 let restored = matches!(action, UserAction::Restore);
+                let epoch = self.account_epoch;
                 self.spawn(from, "action", move |s| {
-                    let (r, changed) = run_action(s, &action);
-                    Work::Toast { msg: r, accounts_changed: changed, restored }
+                    let mut failed = false;
+                    let (r, changed) = run_action(s, &action, &mut failed);
+                    Work::Toast { msg: r, accounts_changed: changed, restored, undo: undo.filter(|_| failed).map(|u| (epoch, u)) }
                 });
             }
             YtFx::LoadComments { key, continuation, append } => {
@@ -3807,7 +4183,7 @@ impl Rig<YtHost> for AppRig {
                     if let Err(e) = &page {
                         crate::log(&format!("comments: {e:#}"));
                     }
-                    Work::Comments { video_id, page: page.ok(), append }
+                    Work::Comments { video_id, page: page.map_err(|e| format!("{e:#}")), append }
                 });
             }
             YtFx::LoadVideoInfo(video_id) => {
@@ -3883,6 +4259,8 @@ impl Rig<YtHost> for AppRig {
             YtFx::ShuffleCancel => self.shuffle_pending = None,
             YtFx::MoreFrom { panel_id, params, channel } => {
                 let addr = Addr { to: MachineId::Cache, req: self.next_addr(from).req };
+                let seq = self.next_req;
+                self.more_from = Some((seq, self.page_top));
                 let (session, done) = (self.session.clone(), self.done.clone());
                 let spawned = plx_base::task::spawn("more-from", move || {
                     let id = with_session(&session, |s| s.menu_panel(&panel_id, &params)).ok().and_then(|menu| {
@@ -3891,7 +4269,7 @@ impl Rig<YtHost> for AppRig {
                             _ => None,
                         })
                     });
-                    done.lock().unwrap().push((addr, Work::MoreFrom(channel, id)));
+                    done.lock().unwrap().push((addr, Work::MoreFrom(seq, channel, id)));
                     plx_machine::present::wake_from_worker();
                 });
                 if spawned.is_none() {

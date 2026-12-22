@@ -227,7 +227,20 @@ fn is_sound_tag(s: &str) -> bool {
 fn finish(mut cues: Vec<Cue>) -> Vec<Cue> {
     cues.retain(|c| !c.text.is_empty() && c.end_ms > c.start_ms);
     cues.sort_by_key(|c| c.start_ms);
-    cues
+    // Texts shown together for the same time (two speakers, a sign and a line): one cue, as only
+    // one shows at a time ([`cue_at`]).
+    let mut out: Vec<Cue> = Vec::with_capacity(cues.len());
+    for c in cues {
+        match out.last_mut() {
+            Some(p) if p.start_ms == c.start_ms && p.end_ms == c.end_ms => {
+                if p.text != c.text {
+                    p.text = format!("{}\n{}", p.text, c.text);
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn join_rows(rows: &[String]) -> String {
@@ -246,7 +259,8 @@ fn clean_line(s: &str) -> String {
             _ => {}
         }
     }
-    let out = decode_entities(&out);
+    // Zero-width spaces (srv3 puts them around text) would keep an empty cue alive.
+    let out = decode_entities(&out).replace(['\u{200b}', '\u{feff}'], "");
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

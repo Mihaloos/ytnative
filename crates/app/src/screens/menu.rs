@@ -73,8 +73,8 @@ enum Act {
     Comments(String),
     /// A time written in a comment: the video beside the comments jumps there.
     JumpTo(u64),
-    /// A comment's replies: (continuation, author).
-    Replies(String, String),
+    /// A comment's replies: (continuation, author, the comments' video).
+    Replies(String, String, String),
     /// A card's video: its info page (description, chapters).
     VideoInfo(String),
     /// The live chat of the live stream playing.
@@ -384,7 +384,7 @@ impl MenuScreen {
             state: State(title.clone()),
             title,
             acts,
-            list: VList { entry, group: G, base: BASE, rect: Rect::new(PANEL.x + 24.0, 130.0, PANEL.w - 48.0, 920.0), row_h: 54.0, text_size: 26 },
+            list: VList { entry, group: G, base: BASE, rect: Rect::new(PANEL.x + 24.0, 130.0, PANEL.w - 48.0, 920.0), row_h: 54.0, text_size: 26, top: Default::default() },
         }
     }
 
@@ -770,10 +770,10 @@ impl MenuScreen {
     }
 
     /// OK on a comment with times in it: a row per time ("Jump to 4:05") and its replies.
-    pub fn comment_times(entry: EntryId, times: &[u64], replies: Option<(String, String)>) -> Self {
+    pub fn comment_times(entry: EntryId, times: &[u64], replies: Option<(String, String)>, video: &str) -> Self {
         let mut acts: Vec<(String, Act)> = times.iter().map(|&ms| (tr("Jump to {}").replace("{}", &ui::fmt_time(ms)), Act::JumpTo(ms))).collect();
         if let Some((token, author)) = replies {
-            acts.push((tr("Replies").to_string(), Act::Replies(token, author)));
+            acts.push((tr("Replies").to_string(), Act::Replies(token, author, video.to_string())));
         }
         Self::make(entry, tr("Comment").to_string(), acts)
     }
@@ -1019,6 +1019,11 @@ impl MenuScreen {
     }
 
     fn run(&self, act: &Act, dir: i32, cx: &Cx<'_, YtHost>, fx: &mut Effects<'_, YtHost>) {
+        // A page over the playing full-screen video: it is paused, not left playing unseen.
+        let covers = matches!(act, Act::OpenChannel(_) | Act::OpenPlaylist(_) | Act::SearchFor(_) | Act::Share(..) | Act::NewLocal(_) | Act::SaveQueue);
+        if covers && cx.views.player.phase == crate::player::Phase::Playing && cx.views.player.mini.is_none() {
+            fx.push(Fx::App(YtFx::TogglePause));
+        }
         match act {
             Act::Play(v) => {
                 fx.push(Fx::Nav(NavOp::Dismiss(self.list.entry)));
@@ -1240,9 +1245,6 @@ impl MenuScreen {
                 fx.push(Fx::Nav(NavOp::Push(YtArg::NameEntry(NamePurpose::NewLocal(vec![video.clone()])))));
             }
             Act::SaveQueue => {
-                if cx.views.player.phase == crate::player::Phase::Playing {
-                    fx.push(Fx::App(YtFx::TogglePause));
-                }
                 fx.push(Fx::Nav(NavOp::Dismiss(self.list.entry)));
                 fx.push(Fx::Nav(NavOp::Push(YtArg::NameEntry(NamePurpose::NewLocal(cx.views.store.play_next.clone())))));
             }
@@ -1315,9 +1317,9 @@ impl MenuScreen {
                 fx.push(Fx::App(YtFx::JumpTo(*ms)));
                 fx.push(Fx::Nav(NavOp::Dismiss(self.list.entry)));
             }
-            Act::Replies(token, author) => {
+            Act::Replies(token, author, video) => {
                 fx.push(Fx::Nav(NavOp::Dismiss(self.list.entry)));
-                fx.push(Fx::Nav(NavOp::Present(YtArg::Replies(token.clone(), author.clone()))));
+                fx.push(Fx::Nav(NavOp::Present(YtArg::Replies(token.clone(), author.clone(), video.clone()))));
             }
             Act::LiveChat => {
                 fx.push(Fx::Nav(NavOp::Dismiss(self.list.entry)));

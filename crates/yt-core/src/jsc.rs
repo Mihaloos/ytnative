@@ -120,6 +120,13 @@ pub struct Player {
 const PROBE_N: &str = "5cNpZqIJ7ixNqU68Y7S";
 
 static LOADED: Mutex<Option<Arc<Player>>> = Mutex::new(None);
+/// One player is prepared at a time: whoever needs the same one meanwhile waits for it instead of
+/// running the slow, memory-hungry solver a second time beside it.
+static PREPARING: Mutex<()> = Mutex::new(());
+/// The player the solver could not handle, when and why: not tried again for a while (every video
+/// would run the whole slow preparation just to fail again).
+static UNSOLVABLE: Mutex<Option<(String, std::time::Instant, String)>> = Mutex::new(None);
+const UNSOLVABLE_FOR: std::time::Duration = std::time::Duration::from_secs(600);
 
 fn cache_file(id: &str) -> std::path::PathBuf {
     crate::paths::data_file(&format!("player-{id}.json"))
@@ -132,6 +139,14 @@ impl Player {
         let id = player_id(url).with_context(|| format!("no player id in {url}"))?.to_string();
         if let Some(p) = LOADED.lock().unwrap().as_ref().filter(|p| p.url == url) {
             return Ok(p.clone());
+        }
+        let _one = PREPARING.lock().unwrap_or_else(|p| p.into_inner());
+        // Prepared by another thread while this one waited.
+        if let Some(p) = LOADED.lock().unwrap().as_ref().filter(|p| p.url == url) {
+            return Ok(p.clone());
+        }
+        if let Some((_, _, why)) = UNSOLVABLE.lock().unwrap().as_ref().filter(|(u, at, _)| u == url && at.elapsed() < UNSOLVABLE_FOR) {
+            bail!("{why} (not tried again yet)");
         }
         let cached = std::fs::read_to_string(cache_file(&id))
             .ok()
@@ -179,7 +194,14 @@ impl Player {
             "requests": [{ "type": "n", "challenges": [PROBE_N] }],
             "output_preprocessed": true,
         });
-        let out = run_solver(&input, PARSE_TIMEOUT_SECS)?;
+        Self::prepared(url, &script, &input, t0).inspect_err(|e| {
+            *UNSOLVABLE.lock().unwrap() = Some((url.to_string(), std::time::Instant::now(), format!("{e:#}")));
+        })
+    }
+
+    /// The solver's part of [`prepare`](Self::prepare), on a downloaded script.
+    fn prepared(url: &str, script: &str, input: &Value, t0: std::time::Instant) -> Result<Player> {
+        let out = run_solver(input, PARSE_TIMEOUT_SECS)?;
         let n = &out["responses"][0];
         if n["type"] != "result" || n["data"][PROBE_N].as_str().is_none_or(|s| s == PROBE_N) {
             bail!("the player's n function was not found ({})", n["error"].as_str().unwrap_or("no answer"));
@@ -192,7 +214,7 @@ impl Player {
             script.len() / 1024,
             preprocessed.len() / 1024
         );
-        Ok(Player { url: url.to_string(), signature_timestamp: signature_timestamp(&script), solver: SOLVER_VERSION.into(), preprocessed })
+        Ok(Player { url: url.to_string(), signature_timestamp: signature_timestamp(script), solver: SOLVER_VERSION.into(), preprocessed })
     }
 
     fn forget_others(keep: &str) {
@@ -222,15 +244,25 @@ impl Player {
         let out = run_solver(&input, SOLVE_TIMEOUT_SECS)?;
         let mut answers = [HashMap::new(), HashMap::new()];
         let kinds: Vec<usize> = [(!n.is_empty()).then_some(0), (!sig.is_empty()).then_some(1)].into_iter().flatten().collect();
+        let mut failed = Vec::new();
+        let asked = kinds.len();
         for (r, kind) in out["responses"].as_array().into_iter().flatten().zip(kinds) {
+            // One kind without an answer: the formats that did not need it still play.
             if r["type"] != "result" {
-                bail!("{} challenge: {}", ["n", "sig"][kind], r["error"].as_str().unwrap_or("no answer"));
+                failed.push(format!("{} challenge: {}", ["n", "sig"][kind], r["error"].as_str().unwrap_or("no answer")));
+                continue;
             }
             for (k, v) in r["data"].as_object().into_iter().flatten() {
                 if let Some(v) = v.as_str() {
                     answers[kind].insert(k.clone(), v.to_string());
                 }
             }
+        }
+        if failed.len() == asked {
+            bail!("{}", failed.join("; "));
+        }
+        for f in &failed {
+            eprintln!("[jsc] {f}");
         }
         let [n, sig] = answers;
         Ok((n, sig))

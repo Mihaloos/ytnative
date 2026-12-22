@@ -46,13 +46,30 @@ jobs:
           # the publishing failed, nothing has changed "since the last release" and no later run
           # would ever publish it. It is published now, from its tag, and nothing new is tagged.
           # Only a plain "no such release" counts; when GitHub cannot be asked, carry on as usual.
+          # With code changed since (the fix of what broke that build, say), a new version is
+          # released instead, with the unpublished one's notes too.
+          code='^(crates/|vendor/|xtask/|native/|Cargo\.(toml|lock)$|config/clients\.json$)'
+          changed=false
+          if git diff --name-only "$last"..HEAD | grep -qE "$code"; then changed=true; fi
           if ! found=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$last" --silent 2>&1) && echo "$found" | grep -q 'HTTP 404'; then
-            echo "::warning::$last is tagged but was never published: publishing it now."
-            echo "resume=$last" >> "$GITHUB_OUTPUT"
-            echo "go=false" >> "$GITHUB_OUTPUT"
-            exit 0
+            if [ "$changed" = false ]; then
+              echo "::warning::$last is tagged but was never published: publishing it now."
+              echo "resume=$last" >> "$GITHUB_OUTPUT"
+              echo "go=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::warning::$last is tagged but was never published: its notes go into the next release."
+            echo "unpublished=$last" >> "$GITHUB_OUTPUT"
           fi
-          if ! git diff --name-only "$last"..HEAD | grep -qE '^(crates/|vendor/|xtask/|native/|Cargo\.(toml|lock)$|config/clients\.json$)'; then
+          if [ "$changed" = false ]; then
+            # Published, but the update address still names another version: its last job failed.
+            pages=$(curl -fsS --max-time 30 "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/api/apps.json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["manifest"]["version"])') || pages=''
+            if [ -n "$pages" ] && [ "v$pages" != "$last" ]; then
+              echo "::warning::The update address still has v$pages: publishing $last again."
+              echo "resume=$last" >> "$GITHUB_OUTPUT"
+              echo "go=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
             echo "No code change since $last: nothing to release."
             echo "go=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -72,6 +89,7 @@ jobs:
         if: steps.check.outputs.go == 'true'
         env:
           LAST: ${{ steps.check.outputs.last }}
+          UNPUBLISHED: ${{ steps.check.outputs.unpublished }}
         run: |
           ver=$(python3 - <<'PY'
           import json
@@ -89,6 +107,9 @@ jobs:
             # Not written for this release: the commits' titles.
             git log --format='- %s' --no-merges "$LAST"..HEAD | grep -v -E '^- Release ([0-9]|notes: emptied)' > docs/release-notes.md || true
           fi
+          if [ -n "$UNPUBLISHED" ]; then
+            git show "$UNPUBLISHED:docs/release-notes.md" >> docs/release-notes.md
+          fi
           echo "Release notes:"; cat docs/release-notes.md
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -99,7 +120,8 @@ jobs:
           : > docs/release-notes.md
           git add docs/release-notes.md
           git commit -m "Release notes: emptied after $ver"
-          git push origin HEAD:main "v$ver"
+          # Both or neither: a tag without main's commits would be released from nowhere.
+          git push --atomic origin HEAD:main "v$ver"
           echo "tag=v$ver" >> "$GITHUB_OUTPUT"
 
   release:

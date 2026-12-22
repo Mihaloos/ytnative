@@ -189,6 +189,14 @@ impl FeedKey {
         FeedKey::Local(QUEUE_ID.to_string())
     }
 
+    /// The page's name for the log: without a search's words (the log goes into reports).
+    pub fn log_name(&self) -> String {
+        match self {
+            FeedKey::Search { .. } => "Search".to_string(),
+            k => format!("{k:?}"),
+        }
+    }
+
     pub fn is_queue(&self) -> bool {
         matches!(self, FeedKey::Local(id) if id == QUEUE_ID)
     }
@@ -361,7 +369,10 @@ pub struct Comments {
     pub items: Vec<yt_core::comments::Comment>,
     pub next: Option<String>,
     pub loading: bool,
+    /// Why the last page failed, as the error says it (drawn in plain words).
     pub error: Option<String>,
+    /// Goes up when the list is loaded anew (not when a page is added to it).
+    pub gen: u32,
 }
 
 #[derive(Default)]
@@ -761,9 +772,10 @@ impl Store {
         Some(dur? * pct / 100)
     }
 
-    /// The cards of "Continue watching" (nothing while the setting is off).
+    /// The cards of "Continue watching" (nothing while the setting is off, nor on a YouTube Kids
+    /// profile: what was played on this TV is everybody's).
     fn continue_items(&self) -> Vec<Item> {
-        if !self.settings.continue_watching_home {
+        if !self.settings.continue_watching_home || self.kids {
             return Vec::new();
         }
         let local = self.resume.continue_watching(CONTINUE_WATCHING_MAX);
@@ -855,22 +867,24 @@ impl Store {
             return;
         }
         let old = if f.continue_row { f.shelves[0].range.clone() } else { 0..0 };
-        let reuse: HashMap<String, u32> = f.cards[old.clone()].iter().map(|c| (c.item.id.clone(), c.elem)).collect();
+        let reuse: HashMap<String, (u32, String)> = f.cards[old.clone()].iter().map(|c| (c.item.id.clone(), (c.elem, c.thumb.clone()))).collect();
         let mut fresh: Vec<Card> = Vec::new();
         for it in &items {
             let it = decorate(it, &self.resume, &self.watched, &mut self.youtube_progress);
             if !filter.keep(&it) || fresh.iter().any(|c| c.item.id == it.id) {
                 continue;
             }
-            let elem = match reuse.get(&it.id) {
-                Some(e) => *e,
+            let (elem, had) = match reuse.get(&it.id) {
+                Some((e, t)) => (*e, Some(t.clone())),
                 None => {
                     self.next_elem += 1;
-                    self.next_elem
+                    (self.next_elem, None)
                 }
             };
+            // The thumbnail DeArrow gave the card stays (it is only looked up once).
+            let thumb = had.filter(|_| self.settings.dearrow_thumbnails).unwrap_or_else(|| card_thumb(&self.settings, &it));
             let replaced = (self.settings.original_titles || self.settings.dearrow_titles).then(|| self.card_titles.get(&it.id).cloned()).flatten();
-            fresh.push(Card { elem, title: replaced.unwrap_or_else(|| it.title.clone()), detail: card_detail(&it), thumb: card_thumb(&self.settings, &it), item: it });
+            fresh.push(Card { elem, title: replaced.unwrap_or_else(|| it.title.clone()), detail: card_detail(&it), thumb, item: it });
         }
         let f = self.feeds.get_mut(&home).unwrap();
         if !f.continue_row && fresh.is_empty() {

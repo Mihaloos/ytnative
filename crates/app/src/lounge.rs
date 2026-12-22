@@ -10,11 +10,10 @@ use yt_core::lounge::{Command, DpadKey, Event, LoungeScreen, NowPlaying, PlayerS
 pub struct Lounge {
     commands: Receiver<Command>,
     events: Sender<Event>,
-    screen: LoungeScreen,
     /// Pairing code for the settings page ("xxx xxx xxx xxx").
     pub code: Arc<Mutex<Option<String>>>,
     /// DIAL server (phone cast menu); `None` when off or the ports are taken.
-    _dial: Option<yt_core::lounge::dial::DialServer>,
+    _dial: Arc<Mutex<Option<yt_core::lounge::dial::DialServer>>>,
     last_report_ms: u32,
     last_phase: Phase,
     last_video: String,
@@ -22,7 +21,12 @@ pub struct Lounge {
 
 /// What a command asks the main loop to do.
 pub enum Action {
-    Play { video_id: String, start_ms: Option<u64>, playlist: Option<String> },
+    /// (`videos`: the phone's own queue, when it is not a playlist of YouTube's.)
+    Play { video_id: String, start_ms: Option<u64>, playlist: Option<String>, videos: Vec<String> },
+    /// The phone's queue changed around the video that plays.
+    Queue(Vec<String>),
+    Next,
+    Previous,
     TogglePause(bool),
     Seek(u64),
     Stop,
@@ -35,28 +39,46 @@ pub enum Action {
 
 impl Lounge {
     pub fn start(device_name: &str, dial: bool) -> anyhow::Result<Lounge> {
-        let http = yt_core::net::builder().timeout(std::time::Duration::from_secs(90)).build()?;
-        let screen = LoungeScreen::new(http, device_name)?;
         let (cmd_tx, commands) = channel();
         let (events, ev_rx) = channel();
         let code = Arc::new(Mutex::new(None));
-        let (runner, coder, code_slot) = (screen.clone(), screen.clone(), code.clone());
-        let dial_tx = cmd_tx.clone();
-        plx_base::task::spawn("lounge", move || runner.run(cmd_tx, ev_rx));
-        let dial = if dial { start_dial(&screen, device_name, dial_tx) } else { None };
-        // Keep a fresh pairing code available while the app runs (codes expire after ~5 min).
-        plx_base::task::spawn("lounge-code", move || loop {
-            match coder.pairing_code() {
-                Ok(c) => *code_slot.lock().unwrap() = Some(c),
-                Err(e) => crate::log(&format!("lounge: pairing code: {e:#}")),
+        let server = Arc::new(Mutex::new(None));
+        let (code_slot, dial_slot, name) = (code.clone(), server.clone(), device_name.to_string());
+        // The first start asks YouTube for the screen's identity: on a worker, and again until the
+        // network is there (the TV may start the app before it is).
+        let spawned = plx_base::task::spawn("lounge", move || {
+            let mut wait = 5;
+            let screen = loop {
+                let made = yt_core::net::builder()
+                    .timeout(std::time::Duration::from_secs(90))
+                    .build()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|http| LoungeScreen::new(http, &name));
+                match made {
+                    Ok(s) => break s,
+                    Err(e) => crate::log(&format!("lounge: not started, trying again in {wait} s: {e:#}")),
+                }
+                std::thread::sleep(std::time::Duration::from_secs(wait));
+                wait = (wait * 2).min(300);
+            };
+            if dial {
+                *dial_slot.lock().unwrap() = start_dial(&screen, &name, cmd_tx.clone());
             }
-            std::thread::sleep(std::time::Duration::from_secs(60));
+            let coder = screen.clone();
+            // Keep a fresh pairing code available while the app runs (codes expire after ~5 min).
+            plx_base::task::spawn("lounge-code", move || loop {
+                match coder.pairing_code() {
+                    Ok(c) => *code_slot.lock().unwrap() = Some(c),
+                    Err(e) => crate::log(&format!("lounge: pairing code: {e:#}")),
+                }
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            });
+            // What was played meanwhile is old news.
+            while ev_rx.try_recv().is_ok() {}
+            screen.run(cmd_tx, ev_rx);
         });
-        Ok(Lounge { commands, events, screen, code, _dial: dial, last_report_ms: 0, last_phase: Phase::Idle, last_video: String::new() })
-    }
-
-    pub fn stop(&self) {
-        self.screen.stop();
+        anyhow::ensure!(spawned.is_some(), "could not start the worker thread");
+        Ok(Lounge { commands, events, code, _dial: server, last_report_ms: 0, last_phase: Phase::Idle, last_video: String::new() })
     }
 
     /// Main thread, every frame: next command, if any, as an action.
@@ -65,13 +87,22 @@ impl Lounge {
         crate::log(&log_text(&cmd));
         match cmd {
             // A queue change for the video already playing: keep playing it.
-            Command::UpdatePlaylist(p) if p.video_id == status.video_id => Action::None,
-            Command::SetPlaylist(p) | Command::UpdatePlaylist(p) if !p.video_id.is_empty() => Action::Play {
-                video_id: p.video_id,
-                start_ms: p.current_time.map(|t| (t * 1000.0) as u64),
-                playlist: p.list_id,
+            Command::UpdatePlaylist(p) if p.video_id == status.video_id => match own_queue(&p) {
+                v if v.is_empty() => Action::None,
+                v => Action::Queue(v),
             },
-            Command::SetVideo { video_id, current_time } => Action::Play { video_id, start_ms: current_time.map(|t| (t * 1000.0) as u64), playlist: None },
+            Command::SetPlaylist(p) | Command::UpdatePlaylist(p) if !p.video_id.is_empty() => {
+                let videos = own_queue(&p);
+                Action::Play {
+                    start_ms: p.current_time.map(|t| (t * 1000.0) as u64),
+                    playlist: p.list_id.filter(|l| !is_queue_id(l)),
+                    videos,
+                    video_id: p.video_id,
+                }
+            }
+            Command::SetVideo { video_id, current_time } => Action::Play { video_id, start_ms: current_time.map(|t| (t * 1000.0) as u64), playlist: None, videos: Vec::new() },
+            Command::Next => Action::Next,
+            Command::Previous => Action::Previous,
             Command::Play => Action::TogglePause(true),
             Command::Pause => Action::TogglePause(false),
             Command::SeekTo(t) => Action::Seek((t * 1000.0) as u64),
@@ -121,6 +152,21 @@ impl Lounge {
             let _ = self.events.send(Event::NowPlaying(np));
         }
         let _ = self.events.send(Event::StateChange(st));
+    }
+}
+
+/// The list id a phone gives the queue it made itself ("RQ..."): no playlist YouTube would open.
+fn is_queue_id(list_id: &str) -> bool {
+    list_id.is_empty() || list_id.starts_with("RQ")
+}
+
+/// The videos of the phone's own queue, when it has more than the one that plays.
+fn own_queue(p: &yt_core::lounge::Playlist) -> Vec<String> {
+    let own = p.list_id.as_deref().is_none_or(is_queue_id);
+    if own && p.video_ids.len() > 1 && p.video_ids.contains(&p.video_id) {
+        p.video_ids.clone()
+    } else {
+        Vec::new()
     }
 }
 
@@ -203,6 +249,20 @@ mod tests {
             user: "Jane Example".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_phones_own_queue_plays_as_a_queue() {
+        let ids = vec!["a".to_string(), "b".to_string()];
+        let mut p = yt_core::lounge::Playlist { video_id: "a".into(), video_ids: ids.clone(), list_id: Some("RQabc".into()), ..Default::default() };
+        assert_eq!(own_queue(&p), ids);
+        p.list_id = None;
+        assert_eq!(own_queue(&p), ids);
+        p.list_id = Some("PLabc".into());
+        assert!(own_queue(&p).is_empty(), "a playlist of YouTube's is opened as one");
+        p.list_id = None;
+        p.video_ids.truncate(1);
+        assert!(own_queue(&p).is_empty(), "one video is no queue");
     }
 
     #[test]

@@ -79,7 +79,7 @@ pub fn generation() -> u32 {
 fn fetch(from: String) {
     let _ = plx_base::task::spawn("whats-new", move || {
         let got = (|| -> anyhow::Result<Notes> {
-            let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(10)).build()?;
+            let http = yt_core::net::builder().timeout(std::time::Duration::from_secs(10)).build()?;
             // GitHub refuses requests without a User-Agent.
             let body = http.get(RELEASES).header("User-Agent", "ytnative").header("Accept", "application/vnd.github+json").send()?.error_for_status()?.text()?;
             Ok(since(&serde_json::from_str(&body)?, &from, crate::update::current_version()))

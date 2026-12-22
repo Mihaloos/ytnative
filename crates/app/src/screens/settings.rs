@@ -242,6 +242,14 @@ fn cycle_str(list: &[&str], cur: &mut String, d: i32) {
     *cur = list[((i + d).rem_euclid(list.len() as i32)) as usize].to_string();
 }
 
+/// [`cycle_str`] through the languages, from one saved under another code of it ("iw").
+fn cycle_lang(list: &[&str], cur: &mut String, d: i32) {
+    if !list.contains(&cur.as_str()) {
+        *cur = crate::i18n::known_language(cur);
+    }
+    cycle_str(list, cur, d);
+}
+
 fn on_off(b: bool) -> String {
     if b { "On".into() } else { "Off".into() }
 }
@@ -385,7 +393,7 @@ fn all_items(page: SettingsPage, s: &Settings) -> Vec<Item> {
             Opt("Preferred audio language", |s| if s.audio_language.is_empty() { "Original".into() } else { language_name(&s.audio_language) }, |s, d| {
                 let mut l = vec![""];
                 l.extend(language_codes());
-                cycle_str(&l, &mut s.audio_language, d);
+                cycle_lang(&l, &mut s.audio_language, d);
             }),
             Opt("Audio only", |s| on_off(s.audio_only), |s, _| s.audio_only = !s.audio_only),
             Opt("Video details", |s| on_off(s.video_details), |s, _| s.video_details = !s.video_details),
@@ -396,7 +404,7 @@ fn all_items(page: SettingsPage, s: &Settings) -> Vec<Item> {
             Opt(
                 "Language",
                 |s| language_name(&s.subtitle_language),
-                |s, d| cycle_str(&language_codes(), &mut s.subtitle_language, d),
+                |s, d| cycle_lang(&language_codes(), &mut s.subtitle_language, d),
             ),
             Opt("Subtitles per channel", |s| on_off(s.subtitles_per_channel), |s, _| s.subtitles_per_channel = !s.subtitles_per_channel),
             Opt("Auto-translate when missing", |s| on_off(s.subtitle_auto_translate), |s, _| s.subtitle_auto_translate = !s.subtitle_auto_translate),
@@ -745,6 +753,7 @@ impl SettingsScreen {
             },
             row_h: RIGHT_ROW_H,
             text_size: TEXT,
+            top: Default::default(),
         };
         SettingsScreen {
             page,
@@ -757,6 +766,7 @@ impl SettingsScreen {
                 rect: Rect::new(36.0, LIST_Y, LEFT_W - 72.0, 84.0 * LEFT_N as f32),
                 row_h: 84.0,
                 text_size: 30,
+                top: Default::default(),
             },
             cat: std::cell::Cell::new(category_of(page)),
             right_last: std::cell::Cell::new([0; SLOTS]),

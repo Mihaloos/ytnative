@@ -14,6 +14,7 @@
 use crate::actions::NotificationOption;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -36,6 +37,13 @@ pub struct BellChannels {
     /// In the order they were added.
     #[serde(default)]
     pub channels: Vec<BellChannel>,
+    /// The other accounts' lists, by account id; `channels` is the list of `account`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub accounts: BTreeMap<String, Vec<BellChannel>>,
+    /// Whose list `channels` is (empty: a list from before each account had its own, which the
+    /// first account to use it keeps).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub account: String,
     #[serde(skip)]
     path: Option<PathBuf>,
 }
@@ -48,8 +56,10 @@ impl BellChannels {
     pub fn load_from(path: &Path) -> Self {
         let mut s: BellChannels = crate::fsutil::load_json_or_default(path);
         // A hand-edited or damaged file: no blank ids, no duplicates.
-        let mut seen = std::collections::HashSet::new();
-        s.channels.retain(|c| !c.id.trim().is_empty() && seen.insert(c.id.clone()));
+        for list in std::iter::once(&mut s.channels).chain(s.accounts.values_mut()) {
+            let mut seen = std::collections::HashSet::new();
+            list.retain(|c| !c.id.trim().is_empty() && seen.insert(c.id.clone()));
+        }
         s.path = Some(path.to_path_buf());
         s
     }
@@ -57,6 +67,19 @@ impl BellChannels {
     pub fn save(&self) -> Result<()> {
         let path = self.path.clone().unwrap_or_else(|| crate::paths::data_file(FILE_NAME));
         crate::fsutil::save_json(&path, self)
+    }
+
+    /// `channels` becomes the list of account `id` (signed out, empty: it stays the last one's).
+    pub fn switch(&mut self, id: &str) {
+        if id.is_empty() || id == self.account {
+            return;
+        }
+        if !self.account.is_empty() {
+            let mine = self.accounts.remove(id).unwrap_or_default();
+            let was = std::mem::replace(&mut self.channels, mine);
+            self.accounts.insert(std::mem::take(&mut self.account), was);
+        }
+        self.account = id.to_string();
     }
 
     pub fn contains(&self, channel_id: &str) -> bool {
@@ -115,10 +138,19 @@ pub fn option_for(options: &[NotificationOption], on: bool) -> Option<&Notificat
 }
 
 static CACHE: Mutex<Option<BellChannels>> = Mutex::new(None);
+/// The account in use ([`set_account`]).
+static ACCOUNT: Mutex<String> = Mutex::new(String::new());
+
+/// The account whose list is used from now on (empty: signed out).
+pub fn set_account(id: &str) {
+    *ACCOUNT.lock().unwrap_or_else(|e| e.into_inner()) = id.to_string();
+}
 
 fn with_cache<T>(f: impl FnOnce(&mut BellChannels) -> T) -> T {
     let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(BellChannels::load))
+    let s = g.get_or_insert_with(BellChannels::load);
+    s.switch(&ACCOUNT.lock().unwrap_or_else(|e| e.into_inner()));
+    f(s)
 }
 
 /// Whether the channel is in the list.
@@ -183,6 +215,25 @@ mod tests {
         assert!(s.remove("UC1"));
         assert!(!s.remove("UC1"));
         assert_eq!(s.ids(), ["UC2"]);
+    }
+
+    #[test]
+    fn each_account_has_its_own_list() {
+        // A list from before: the first account keeps it.
+        let mut s: BellChannels = serde_json::from_str(r#"{"channels":[{"id":"UC1"}]}"#).unwrap();
+        s.switch("a");
+        assert_eq!(s.ids(), ["UC1"]);
+        s.switch("b");
+        assert!(s.ids().is_empty());
+        s.add("UC2", "Two");
+        s.switch("a");
+        assert_eq!(s.ids(), ["UC1"]);
+        // As saved and read again, whoever is signed in then.
+        let mut s: BellChannels = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        s.switch("b");
+        assert_eq!(s.ids(), ["UC2"]);
+        s.switch("a");
+        assert_eq!(s.ids(), ["UC1"]);
     }
 
     #[test]

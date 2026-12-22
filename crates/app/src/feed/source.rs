@@ -201,6 +201,32 @@ pub struct SourceCtl {
     pub playhead_ns: AtomicI64,
     /// The video download speed (bits per second, 0: not measured yet), for "Video details".
     pub speed_bps: AtomicU64,
+    /// A live video segment ran into its request's time limit halfway.
+    pub body_timed_out: AtomicBool,
+}
+
+/// The newest published moment of a live stream (ns on its timeline), and when that was learnt:
+/// only segment answers tell it, and none come while a paused stream's lane is full.
+#[derive(Default)]
+pub struct LiveEdge(Mutex<(i64, Option<Instant>)>);
+
+impl LiveEdge {
+    /// Known longer than this: the stream has gone on since.
+    const FRESH: Duration = Duration::from_secs(10);
+
+    pub fn bump(&self, ns: i64) {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if ns >= g.0 {
+            *g = (ns, Some(Instant::now()));
+        }
+    }
+
+    /// Where it is now: as last told, or that much further when it was told a while ago.
+    pub fn now(&self) -> i64 {
+        let g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let since = g.1.map_or(Duration::ZERO, |t| t.elapsed());
+        g.0 + if since > Self::FRESH { since.as_nanos() as i64 } else { 0 }
+    }
 }
 
 impl SourceCtl {
@@ -337,11 +363,23 @@ pub fn run_ranged(fmt: serde_json::Value, ua: String, lane: Arc<Lane>, ctl: Arc<
         Ok(h) => h,
         Err(e) => return lane.fail(format!("http: {e}")),
     };
-    let mut track = match RangedTrack::open(http, &fmt, &ua) {
+    let audio_track = fmt["audioTrack"]["id"].as_str();
+    let opened = RangedTrack::open(http.clone(), &fmt, &ua).or_else(|e| {
+        // Refused before the first byte: the fresh URLs a refused segment would get, once.
+        if !url_refused(&format!("{e:#}")) {
+            return Err(e);
+        }
+        crate::log(&format!("feed: open itag {}: {e:#}; resolving again", fmt["itag"]));
+        let Some(r) = refresh.as_ref().and_then(|f| f()) else { return Err(e) };
+        match yt_core::sabr::formats::by_itag_of_track(&r.adaptive, fmt["itag"].as_i64().unwrap_or(0) as i32, audio_track) {
+            Some(f) => RangedTrack::open(http, f, r.client.user_agent()),
+            None => Err(e),
+        }
+    });
+    let mut track = match opened {
         Ok(t) => t,
         Err(e) => return lane.fail(format!("open itag {}: {e:#}", fmt["itag"])),
     };
-    let audio_track = fmt["audioTrack"]["id"].as_str();
     let info = track.track().clone();
     let framer = match Framer::new(&info) {
         Ok(f) => f,
@@ -606,7 +644,7 @@ pub fn live_head(http: &reqwest::blocking::Client, url: &str, ua: &str) -> anyho
 /// `x-head-time-millis`); the whole DVR window back to sequence 0 is addressable. `edge` gets the
 /// head's stream time for the HUD. `recording`: the stream has ended (an unprocessed recording),
 /// so the segment after the head is the end, not one still to come.
-pub fn run_live(fmt: serde_json::Value, ua: String, lane: Arc<Lane>, ctl: Arc<SourceCtl>, kind: Kind, edge: Arc<AtomicI64>, recording: bool) {
+pub fn run_live(fmt: serde_json::Value, ua: String, lane: Arc<Lane>, ctl: Arc<SourceCtl>, kind: Kind, edge: Arc<LiveEdge>, recording: bool) {
     let container = Container::from_mime(fmt["mimeType"].as_str().unwrap_or(""));
     let http = match reqwest::blocking::Client::builder().timeout(Duration::from_secs(20)).build() {
         Ok(h) => h,
@@ -624,7 +662,8 @@ pub fn run_live(fmt: serde_json::Value, ua: String, lane: Arc<Lane>, ctl: Arc<So
         Ok(h) => h,
         Err(e) => return lane.fail(format!("itag {itag}: {e:#}")),
     };
-    edge.fetch_max(head_ns, Relaxed);
+    edge.bump(head_ns);
+    let mut head_at = Instant::now();
     // Sequence whose span covers stream time `t` (the head segment ends at `head_ns`).
     let seq_for = |t: i64, head: u64, head_ns: i64| -> u64 {
         let back = ((head_ns - t).max(0) + seg_ns - 1) / seg_ns;
@@ -634,7 +673,7 @@ pub fn run_live(fmt: serde_json::Value, ua: String, lane: Arc<Lane>, ctl: Arc<So
     let (mut gen, target) = ctl.current();
     let mut seq = seq_for(target - lead, head, head_ns);
     let mut trim = Trim { target: Some(target) };
-    let mut framer: Option<Framer> = None;
+    let mut framer: Option<(Framer, Vec<u8>)> = None;
     let mut failures = 0u32;
     // Consecutive answers with an HTTP error status other than "not published yet".
     let mut http_failures = 0u32;
@@ -645,6 +684,18 @@ pub fn run_live(fmt: serde_json::Value, ua: String, lane: Arc<Lane>, ctl: Arc<So
         let (g, t) = ctl.current();
         if g != gen {
             gen = g;
+            // After a long pause the head known here is that old: a seek towards live would land
+            // that far behind it.
+            if !recording && head_at.elapsed() > LiveEdge::FRESH {
+                match live_head(&http, &url, &ua) {
+                    Ok((h, ns)) => {
+                        (head, head_ns) = (head.max(h), head_ns.max(ns));
+                        edge.bump(head_ns);
+                        head_at = Instant::now();
+                    }
+                    Err(e) => crate::log(&format!("feed: live itag {itag}: head: {e:#}")),
+                }
+            }
             seq = seq_for(t - lead, head, head_ns);
             trim = Trim { target: Some(t) };
             ended = false;
@@ -662,10 +713,10 @@ pub fn run_live(fmt: serde_json::Value, ua: String, lane: Arc<Lane>, ctl: Arc<So
             Err(e) => {
                 failures += 1;
                 crate::log(&format!("feed: live itag {itag} sq {seq}: {e}"));
-                if failures >= 8 {
+                if failures >= 8 && lane.is_empty() {
                     return lane.fail(format!("live itag {itag}: {e}"));
                 }
-                std::thread::sleep(Duration::from_millis(500 * failures as u64));
+                std::thread::sleep(Duration::from_millis(500 * failures.min(8) as u64));
                 continue;
             }
         };
@@ -676,7 +727,8 @@ pub fn run_live(fmt: serde_json::Value, ua: String, lane: Arc<Lane>, ctl: Arc<So
             }
             head = head.max(s as u64);
             head_ns = head_ns.max(ms * 1_000_000);
-            edge.fetch_max(head_ns, Relaxed);
+            edge.bump(head_ns);
+            head_at = Instant::now();
         }
         let status = resp.status();
         let code = status.as_u16();
@@ -713,6 +765,12 @@ pub fn run_live(fmt: serde_json::Value, ua: String, lane: Arc<Lane>, ctl: Arc<So
             Err(e) => {
                 failures += 1;
                 crate::log(&format!("feed: live itag {itag} sq {seq} body: {e}"));
+                if e.is_timeout() && kind == Kind::Video {
+                    ctl.body_timed_out.store(true, Relaxed);
+                }
+                if failures >= 8 && lane.is_empty() {
+                    return lane.fail(format!("live itag {itag}: {e}"));
+                }
                 std::thread::sleep(Duration::from_millis(500));
                 continue;
             }
@@ -739,14 +797,23 @@ pub fn run_live(fmt: serde_json::Value, ua: String, lane: Arc<Lane>, ctl: Arc<So
             seq += 1;
             continue;
         }
-        if framer.is_none() {
+        // The decoder's settings may change midway (a broadcaster starting over): each segment
+        // brings its own.
+        let changed = |f: &(Framer, Vec<u8>)| d.tracks().first().is_some_and(|t| t.config != f.1);
+        if framer.as_ref().is_none_or(changed) {
             let Some(info) = d.tracks().first().cloned() else {
                 crate::log(&format!("feed: live itag {itag} sq {seq}: no track in the segment ({} bytes)", body.len()));
                 seq += 1;
                 continue;
             };
             match Framer::new(&info) {
-                Ok(f) => framer = Some(f),
+                Ok(f) => {
+                    let first = framer.is_none();
+                    framer = Some((f, info.config.clone()));
+                    if !first {
+                        crate::log(&format!("feed: live itag {itag} sq {seq}: new decoder settings"));
+                    }
+                }
                 Err(e) => return lane.fail(format!("{e:#}")),
             }
             lane.set_track(info);
@@ -758,7 +825,7 @@ pub fn run_live(fmt: serde_json::Value, ua: String, lane: Arc<Lane>, ctl: Arc<So
         if ctl.gen.load(Acquire) != gen {
             continue;
         }
-        for u in trim.apply(kind, frame_all(framer.as_ref().unwrap(), aus)) {
+        for u in trim.apply(kind, frame_all(&framer.as_ref().unwrap().0, aus)) {
             if !lane.push(gen, u) {
                 break;
             }

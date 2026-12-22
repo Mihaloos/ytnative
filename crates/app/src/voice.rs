@@ -42,7 +42,8 @@ pub fn start() {
 fn on_interactor(app: &'static Luna, wide: &'static Luna, msg: &str) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(msg) else { return };
     if v["command"].as_str() != Some("setContext") {
-        return crate::log(&format!("voice: {}", msg.chars().take(200).collect::<String>()));
+        // Its name only: what was said does not belong in the log.
+        return crate::log(&format!("voice: command {}", v["command"].as_str().unwrap_or("(none)")));
     }
     // The session's events first, so the result is not missed; then the answer that lets it run.
     // Earlier sessions' subscriptions are never cancelled: only the latest press acts.

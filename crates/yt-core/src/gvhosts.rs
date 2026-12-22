@@ -115,6 +115,12 @@ pub fn is_unanswered(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(|r| r.is_connect() || (r.is_timeout() && !r.is_body() && !r.is_decode())))
 }
 
+/// A server that took the connection and then sent nothing until the timeout: asking it again only
+/// waits as long once more.
+pub fn is_silent(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(|r| r.is_timeout() && !r.is_connect() && !r.is_body() && !r.is_decode()))
+}
+
 #[cfg(test)]
 pub(crate) fn clear_failed() {
     if let Ok(mut g) = FAILED.lock() {

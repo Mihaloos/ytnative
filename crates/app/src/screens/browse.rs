@@ -235,7 +235,7 @@ impl BrowseScreen {
         let section = Section::boot(&store.settings.boot_section, &store.settings, store.signed_in, store.kids);
         BrowseScreen {
             entry,
-            nav: VList { entry, group: G_NAV, base: NAV_BASE, rect: Rect::new(24.0, 150.0, 340.0, 860.0), row_h: 68.0, text_size: 30 },
+            nav: VList { entry, group: G_NAV, base: NAV_BASE, rect: Rect::new(24.0, 150.0, 340.0, 860.0), row_h: 68.0, text_size: 30, top: Default::default() },
             grid: Grid::new(entry, spec()),
             cols: ui::card_cols(),
             stack: Stack::new(entry).clipped(Rect::new(0.0, 0.0, 1920.0, 1080.0)),
@@ -523,6 +523,13 @@ impl Machine<YtHost> for BrowseScreen {
                 return Handled::Yes;
             } else {
                 self.nav_open.set(false);
+            }
+        }
+        // Another key after a first BACK on the sidebar: the viewer goes on there, it stays open.
+        if let ScreenEvent::Input(plx_machine::machine::InputEvent { kind: plx_machine::machine::InputKind::Key { key, edge: plx_machine::machine::Edge::Down, .. }, .. }) = ev {
+            if self.back_at != 0 && *key != plx_machine::machine::Key::Back {
+                self.back_at = 0;
+                fx.push(Fx::CancelTimer(T_BACK));
             }
         }
         // BACK on the content brings the sidebar; BACK on the sidebar leaves the app.

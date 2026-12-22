@@ -204,6 +204,10 @@ pub struct SearchScreen {
     state: State,
 }
 
+fn recent_searches() -> Vec<String> {
+    yt_core::search_history::SearchHistory::load().list().iter().take(10).cloned().collect()
+}
+
 impl SearchScreen {
     pub fn new(entry: EntryId) -> Self {
         SearchScreen {
@@ -214,8 +218,8 @@ impl SearchScreen {
             cursor: None,
             focus_req: std::cell::Cell::new(None),
             query: String::new(),
-            recent: yt_core::search_history::SearchHistory::load().list().iter().take(10).cloned().collect(),
-            sug: VList { entry, group: G_SUG, base: SUG_BASE, rect: Rect::new(1000.0, 300.0, 820.0, 700.0), row_h: 70.0, text_size: 30 },
+            recent: recent_searches(),
+            sug: VList { entry, group: G_SUG, base: SUG_BASE, rect: Rect::new(1000.0, 300.0, 820.0, 700.0), row_h: 70.0, text_size: 30, top: Default::default() },
             state: State(String::new()),
         }
     }
@@ -396,7 +400,8 @@ impl SearchScreen {
             }
         }
         self.state = State(self.query.clone());
-        if !self.query.is_empty() && self.naming.is_none() {
+        // (Nothing typed: the last word's suggestions go.)
+        if self.naming.is_none() {
             fx.push(Fx::App(YtFx::Suggest(self.query.clone())));
         }
         fx.invalidate(plx_machine::present::Provenance::Input);
@@ -454,6 +459,12 @@ impl Machine<YtHost> for SearchScreen {
             }
             ScreenEvent::Mount if crate::textin::exclusive() => {
                 crate::textin::show();
+                Handled::Yes
+            }
+            // Back from the results: what was just searched for is a recent search now.
+            ScreenEvent::Uncover if self.naming.is_none() => {
+                self.recent = recent_searches();
+                fx.invalidate(plx_machine::present::Provenance::Lifecycle);
                 Handled::Yes
             }
             // Left, or covered by the results: the TV's keyboard goes.

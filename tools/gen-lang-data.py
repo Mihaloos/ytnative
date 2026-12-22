@@ -229,10 +229,11 @@ def gen_dates():
     for code, cl in UI_DATES.items():
         loc = Locale.parse(cl)
         months = [loc.months['format']['wide'][i] for i in range(1, 13)]
-        # Babel numbers weekdays from Monday = 0.
-        days = [loc.days['format']['wide'][(i + 6) % 7] for i in range(7)]
         full = pattern(loc.date_formats['long'].pattern)
         wdm = no_year(loc.date_formats['full'].pattern)
+        # Babel numbers weekdays from Monday = 0. "cccc" asks for the name standing alone.
+        form = 'stand-alone' if 'cccc' in wdm else 'format'
+        days = [loc.days[form]['wide'][(i + 6) % 7] for i in range(7)]
         out.append(f'    ({rs(code)}, [{", ".join(rs(m) for m in months)}], [{", ".join(rs(d) for d in days)}], {rs(full)}, {rs(wdm)}),')
     out.append('];')
     return '\n'.join(out) + '\n'

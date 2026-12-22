@@ -1064,7 +1064,7 @@ impl Row {
 }
 
 /// A focusable vertical list. Elements are `base + index`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct VList {
     pub entry: EntryId,
     pub group: GroupId,
@@ -1072,6 +1072,8 @@ pub struct VList {
     pub rect: Rect,
     pub row_h: f32,
     pub text_size: i32,
+    /// The first row shown last time ([`VList::top_for`]).
+    pub top: std::cell::Cell<usize>,
 }
 
 impl VList {
@@ -1087,13 +1089,17 @@ impl VList {
     pub fn key(&self, i: usize) -> FocusKey<u32> {
         FocusKey { entry: self.entry, elem: self.elem(i) }
     }
-    /// First visible row so that `focus` stays on screen.
+    /// First visible row: it stays where it is and only moves to keep `focus` on screen, so the
+    /// rows do not slide away under a pointer going up a scrolled list.
     pub fn top_for(&self, focus: Option<usize>, len: usize) -> usize {
         let vis = self.rows_visible();
-        match focus {
-            Some(f) if f >= vis => (f + 1 - vis).min(len.saturating_sub(vis)),
-            _ => 0,
+        let mut t = self.top.get();
+        if let Some(f) = focus {
+            t = t.min(f).max((f + 1).saturating_sub(vis));
         }
+        t = t.min(len.saturating_sub(vis));
+        self.top.set(t);
+        t
     }
     pub fn row_rect(&self, i: usize, top: usize) -> Rect {
         Rect::new(self.rect.x, self.rect.y + (i as f32 - top as f32) * self.row_h, self.rect.w, self.row_h - 6.0)
@@ -1246,7 +1252,7 @@ impl ChoiceBox {
             row,
             options,
             current,
-            list: VList { entry, group: CHOICE_GROUP, base: CHOICE_BASE, rect: Rect::new(x + 8.0, y + 8.0, w - 16.0, h - 16.0), row_h: ROW_H, text_size: 26 },
+            list: VList { entry, group: CHOICE_GROUP, base: CHOICE_BASE, rect: Rect::new(x + 8.0, y + 8.0, w - 16.0, h - 16.0), row_h: ROW_H, text_size: 26, top: Default::default() },
             raw: false,
         }
     }
@@ -1546,5 +1552,21 @@ mod bundled_script_font_tests {
             assert!(c.contains(cp), "armenian: U+{cp:04X}");
         }
         assert!(!(0x0590..0x0700).any(|cp| c.contains(cp)), "armenian carries Hebrew or Arabic");
+    }
+}
+
+#[cfg(test)]
+mod vlist_tests {
+    use super::*;
+
+    #[test]
+    fn a_list_moves_only_to_keep_the_focus_in_view() {
+        let l = VList { entry: EntryId(1), group: GroupId(1), base: 0, rect: Rect::new(0.0, 0.0, 100.0, 50.0), row_h: 10.0, text_size: 8, top: Default::default() };
+        assert_eq!(l.top_for(Some(2), 20), 0);
+        assert_eq!(l.top_for(Some(9), 20), 5, "down past the last row shown");
+        assert_eq!(l.top_for(Some(6), 20), 5, "up inside the view: it stays");
+        assert_eq!(l.top_for(None, 20), 5, "the focus elsewhere: it stays");
+        assert_eq!(l.top_for(Some(3), 20), 3, "up past the first row shown");
+        assert_eq!(l.top_for(Some(1), 3), 0, "a list that became short");
     }
 }

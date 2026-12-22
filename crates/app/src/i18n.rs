@@ -264,6 +264,13 @@ pub fn tr(s: &str) -> &str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_language_has_one_code() {
+        for (code, want) in [("iw", "he"), ("he", "he"), ("tl", "fil"), ("nb-NO", "no"), ("zh-CN", "zh-Hans"), ("zh", "zh-Hans"), ("zh-TW", "zh-Hant"), ("zh-Hant-HK", "zh-Hant"), ("de-DE", "de"), ("PT_br", "pt"), ("xx-YY", "xx")] {
+            assert_eq!(known_language(code), want, "{code}");
+        }
+    }
+
 
 
     #[test]
@@ -411,6 +418,23 @@ pub const LANGUAGES: &[(&str, &str)] = &[
     ("eo", "Esperanto"),
     ("la", "Latina"),
 ];
+
+/// A code as the language lists have it ("iw" -> "he", "zh-TW" -> "zh-Hant", "de-DE" -> "de");
+/// one they do not have, as its base language.
+pub fn known_language(code: &str) -> String {
+    let low = code.to_ascii_lowercase().replace('_', "-");
+    let base = low.split('-').next().unwrap_or(&low);
+    match base {
+        "zh" if low.split('-').any(|p| matches!(p, "hant" | "tw" | "hk" | "mo")) => return "zh-Hant".into(),
+        "zh" => return "zh-Hans".into(),
+        "iw" => return "he".into(),
+        "tl" => return "fil".into(),
+        "nb" => return "no".into(),
+        _ => {}
+    }
+    let known = |c: &str| LANGUAGES.iter().find(|(k, _)| k.eq_ignore_ascii_case(c)).map(|(k, _)| k.to_string());
+    known(&low).or_else(|| known(base)).unwrap_or_else(|| base.to_string())
+}
 
 /// A language code as the language's own name ("hu" -> "Magyar", "pt-BR" -> "Português").
 /// Unknown codes fall back to their base language, then to the code itself.

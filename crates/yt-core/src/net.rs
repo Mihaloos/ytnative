@@ -84,7 +84,16 @@ pub fn get_with_frontend_fallback(http: &reqwest::blocking::Client, url: &str, t
         return http.get(url).send();
     }
     if let Some(Some(c)) = route(&host) {
-        return c.get(url).send();
+        match c.get(url).send() {
+            // That address is gone too (another network, a front end taken down): forgotten, and
+            // looked for anew below.
+            Err(e) if e.is_connect() => {
+                if let Some(r) = ROUTES.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+                    r.remove(&host);
+                }
+            }
+            other => return other,
+        }
     }
     let err = match http.get(url).send() {
         Err(e) if e.is_connect() => e,
@@ -179,9 +188,13 @@ struct Doh {
     down_until: Arc<Mutex<Option<Instant>>>,
 }
 
+/// Well under the shortest timeout of the clients that use the resolver: a request must live to
+/// see the system resolver's answer.
+const DOH_TIMEOUT: Duration = Duration::from_millis(2500);
+
 impl Doh {
     fn new(url: String) -> Doh {
-        let http = reqwest::Client::builder().timeout(Duration::from_secs(5)).no_proxy().build().unwrap_or_default();
+        let http = reqwest::Client::builder().timeout(DOH_TIMEOUT).no_proxy().build().unwrap_or_default();
         Doh { url, http, cache: Arc::default(), down_until: Arc::default() }
     }
 }
@@ -200,19 +213,21 @@ impl Resolve for Doh {
             let mut ttl = 300u64;
             let doh_down = down_until.lock().unwrap().is_some_and(|t| Instant::now() < t);
             if !doh_down {
-                let mut answered = false;
                 for ty in ["A", "AAAA"] {
-                    if let Ok((found, t)) = query(&http, &url, &host, ty).await {
-                        answered = true;
-                        ttl = ttl.min(t.max(30));
-                        ips.extend(found);
+                    match query(&http, &url, &host, ty).await {
+                        Ok((found, t)) => {
+                            ttl = ttl.min(t.max(30));
+                            ips.extend(found);
+                        }
+                        // No answer to the first question: the second would only wait as long.
+                        Err(_) => {
+                            *down_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs(60));
+                            break;
+                        }
                     }
                     if !ips.is_empty() {
                         break; // IPv4 is enough; AAAA only when there is no A record.
                     }
-                }
-                if !answered {
-                    *down_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs(60));
                 }
             }
             if ips.is_empty() {

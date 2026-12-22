@@ -324,7 +324,10 @@ fn import_grayjay(v: &Value) -> Result<Vec<Group>> {
                 g.add_channel(ChannelRef::new(id));
             }
         }
-        out.push(g);
+        // Other services' channels only: nothing to show here.
+        if !g.channels.is_empty() {
+            out.push(g);
+        }
     }
     Ok(out)
 }

@@ -93,8 +93,8 @@ fn draw_footer(p: plx_ui::Painter, cm: &yt_core::comments::Comment, x: f32, y: f
 #[derive(Default)]
 struct Layout {
     key: String,
-    /// Id of the first comment laid out: a reload with other comments resets the layout.
-    first: String,
+    /// `Comments::gen` when laid out: a reload resets the layout.
+    gen: u32,
     lines: Vec<Vec<String>>,
     top: Vec<f32>,
     h: Vec<f32>,
@@ -125,6 +125,8 @@ impl LogicalState for State {
 pub struct CommentsScreen {
     /// Store key: the video id, or the replies continuation for a reply thread.
     video_id: String,
+    /// The video these comments are on.
+    video: String,
     /// Some(parent author) when showing replies.
     replies_to: Option<String>,
     list: VList,
@@ -143,12 +145,13 @@ pub struct CommentsScreen {
 }
 
 impl CommentsScreen {
-    pub fn new(entry: EntryId, video_id: String, replies_to: Option<String>) -> Self {
+    pub fn new(entry: EntryId, video_id: String, replies_to: Option<String>, video: String) -> Self {
         CommentsScreen {
             state: State(video_id.clone()),
             replies_to,
+            video,
             video_id,
-            list: VList { entry, group: G, base: BASE, rect: Rect::new(PANEL.x + 20.0, 100.0, PANEL.w - 40.0, 970.0), row_h: 192.0, text_size: TEXT },
+            list: VList { entry, group: G, base: BASE, rect: Rect::new(PANEL.x + 20.0, 100.0, PANEL.w - 40.0, 970.0), row_h: 192.0, text_size: TEXT, top: Default::default() },
             scroll_at: std::cell::Cell::new(0.0),
             scroll_to: 0.0,
             layout: Default::default(),
@@ -277,7 +280,7 @@ impl Machine<YtHost> for CommentsScreen {
                     // Times written in it jump there in the video beside the panel.
                     let dur = cx.views.player.duration_ms;
                     let mut times: Vec<u64> = Vec::new();
-                    if over_player(cx) && !cx.views.player.live {
+                    if over_player(cx) && !cx.views.player.live && cx.views.player.video_id == self.video {
                         for (_, ms) in yt_core::watch::time_tokens(&c.text) {
                             if !times.contains(&ms) && (dur == 0 || ms < dur) {
                                 times.push(ms);
@@ -289,9 +292,9 @@ impl Machine<YtHost> for CommentsScreen {
                             fx.push(Fx::App(YtFx::JumpTo(times[0])));
                             fx.push(Fx::App(YtFx::Toast(crate::i18n::tr("Jumped to {}").replace("{}", &ui::fmt_time(times[0])))));
                         }
-                        (0, Some((token, author))) => fx.push(Fx::Nav(NavOp::Present(YtArg::Replies(token, author)))),
+                        (0, Some((token, author))) => fx.push(Fx::Nav(NavOp::Present(YtArg::Replies(token, author, self.video.clone())))),
                         (0, None) => {}
-                        (_, replies) => fx.push(Fx::Nav(NavOp::Present(YtArg::CommentTimes(times, replies)))),
+                        (_, replies) => fx.push(Fx::Nav(NavOp::Present(YtArg::CommentTimes(times, replies, self.video.clone())))),
                     }
                 }
             }
@@ -386,17 +389,20 @@ impl Screen<YtHost> for CommentsScreen {
         };
         if c.items.is_empty() {
             // Network trouble in plain words.
-            let net = c.error.as_deref().and_then(crate::net::classify).map(|n| crate::i18n::tr(n.title()).to_string());
-            let msg = net.or_else(|| c.error.clone()).unwrap_or_else(|| crate::i18n::tr(if c.loading { "Loading\u{2026}" } else { "No comments" }).to_string());
-            ui::text_cut(p, f.measure, &msg, PANEL.x + PANEL.w / 2.0, 500.0, PANEL.w - 80.0, 30, ui::DIM, ui::ALIGN_CENTER, false);
+            let msg = match c.error.as_deref() {
+                _ if c.loading => "Loading\u{2026}",
+                Some(e) if e.contains("comments are off") => "No comments",
+                Some(e) => crate::net::classify(e).map_or("Couldn't load comments", |n| n.title()),
+                None => "No comments",
+            };
+            ui::text_cut(p, f.measure, crate::i18n::tr(msg), PANEL.x + PANEL.w / 2.0, 500.0, PANEL.w - 80.0, 30, ui::DIM, ui::ALIGN_CENTER, false);
             return;
         }
         // Lay out what arrived since the last frame.
         {
             let mut l = self.layout.borrow_mut();
-            let first = c.items.first().map(|cm| cm.id.clone()).unwrap_or_default();
-            if l.key != self.video_id || l.first != first || l.lines.len() > c.items.len() {
-                *l = Layout { key: self.video_id.clone(), first, ..Default::default() };
+            if l.key != self.video_id || l.gen != c.gen || l.lines.len() > c.items.len() {
+                *l = Layout { key: self.video_id.clone(), gen: c.gen, ..Default::default() };
             }
             let w = self.list.rect.w - 40.0;
             let from = l.lines.len();

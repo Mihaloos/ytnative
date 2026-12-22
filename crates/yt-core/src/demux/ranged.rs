@@ -100,7 +100,8 @@ fn fetch_retry(http: &reqwest::blocking::Client, url: &str, user_agent: &str, a:
             Ok(d) => return Ok(d),
             Err(e) => {
                 tries += 1;
-                if tries >= 3 {
+                // (A server that never answers is left at once: a second host may be known.)
+                if tries >= 3 || crate::gvhosts::is_silent(&e) {
                     return Err(e);
                 }
                 std::thread::sleep(Duration::from_millis(300 * tries));
