@@ -32,6 +32,9 @@ struct SdlRect {
 type CreateFn = unsafe extern "C" fn(c_int) -> *const c_char;
 #[cfg(not(windows))]
 type SetFn = unsafe extern "C" fn(*const c_char, *mut SdlRect, *mut SdlRect) -> c_int;
+/// (window, whole picture, part shown, where on the screen)
+#[cfg(not(windows))]
+type CropFn = unsafe extern "C" fn(*const c_char, *mut SdlRect, *mut SdlRect, *mut SdlRect) -> c_int;
 #[cfg(not(windows))]
 type DestroyFn = unsafe extern "C" fn(*const c_char);
 
@@ -52,6 +55,35 @@ pub enum Zoom {
     Fill,
     /// 125 % centre crop.
     Zoom,
+}
+
+/// The part `[x, y, w, h]` of a `w`x`h` picture that `zoom` shows, in even pixels.
+#[cfg_attr(windows, allow(dead_code))]
+fn zoom_crop(zoom: Zoom, w: i32, h: i32) -> [i32; 4] {
+    let even = |v: i32| v & !1;
+    let (cw, ch) = match zoom {
+        Zoom::Fit => return [0, 0, w, h],
+        // Cropped to the screen's 16:9 (which a 16:9 picture is already).
+        Zoom::Fill if w * 9 > h * 16 => (even(h * 16 / 9), h),
+        Zoom::Fill if w * 9 < h * 16 => (w, even(w * 9 / 16)),
+        Zoom::Fill => return [0, 0, w, h],
+        Zoom::Zoom => (even(w * 4 / 5), even(h * 4 / 5)),
+    };
+    [even((w - cw) / 2), even((h - ch) / 2), cw, ch]
+}
+
+#[cfg(test)]
+mod zoom_tests {
+    use super::{zoom_crop, Zoom};
+
+    #[test]
+    fn a_zoom_shows_the_middle_of_the_picture() {
+        assert_eq!(zoom_crop(Zoom::Fit, 1920, 800), [0, 0, 1920, 800]);
+        assert_eq!(zoom_crop(Zoom::Fill, 1920, 800), [248, 0, 1422, 800], "a wide film loses its sides");
+        assert_eq!(zoom_crop(Zoom::Fill, 1440, 1080), [0, 134, 1440, 810], "4:3 loses top and bottom");
+        assert_eq!(zoom_crop(Zoom::Fill, 3840, 2160), [0, 0, 3840, 2160], "16:9 fills the screen already");
+        assert_eq!(zoom_crop(Zoom::Zoom, 1920, 1080), [192, 108, 1536, 864]);
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -700,23 +732,21 @@ impl Player {
         let (w, h) = {
             let mut s = self.status.lock().unwrap();
             s.zoom = zoom;
-            (s.width.max(1) as f32, s.height.max(1) as f32)
+            (s.width.max(1) as c_int, s.height.max(1) as c_int)
         };
         let Some(win) = &self.window else { return };
         let Some(set) = sdl_sym::<SetFn>("SDL_webOSSetExportedWindow") else { return };
-        let (sw, sh) = match zoom {
-            Zoom::Fit => (w, h),
-            Zoom::Fill => {
-                // Crop the source to the screen's 16:9.
-                let target = 16.0 / 9.0;
-                if w / h > target { (h * target, h) } else { (w, w / target) }
-            }
-            Zoom::Zoom => (w / 1.25, h / 1.25),
-        };
-        let mut src = SdlRect { x: ((w - sw) / 2.0) as c_int, y: ((h - sh) / 2.0) as c_int, w: sw as c_int, h: sh as c_int };
+        let [x, y, cw, ch] = zoom_crop(zoom, w, h);
+        let mut org = SdlRect { x: 0, y: 0, w, h };
+        let mut src = SdlRect { x, y, w: cw, h: ch };
         let mut dst = SdlRect { x: 0, y: 0, w: 1920, h: 1080 };
-        let r = unsafe { set(win.as_ptr(), &mut src, &mut dst) };
-        crate::log(&format!("player: zoom {zoom:?} src {}x{} -> {r}", src.w, src.h));
+        // `SDL_webOSSetExportedWindow` places the whole picture and ends a crop (webOS ignores a
+        // partial source there); a crop has its own call (#83).
+        let r = match sdl_sym::<CropFn>("SDL_webOSExportedSetCropRegion").filter(|_| (cw, ch) != (w, h)) {
+            Some(crop) => unsafe { crop(win.as_ptr(), &mut org, &mut src, &mut dst) },
+            None => unsafe { set(win.as_ptr(), &mut org, &mut dst) },
+        };
+        crate::log(&format!("player: zoom {zoom:?} {cw}x{ch} of {w}x{h} -> {r}"));
     }
 
     /// Playback speed (0.25..`MAX_SPEED`, the speeds offered) through uMediaServer's setPlayRate.

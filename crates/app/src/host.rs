@@ -694,6 +694,8 @@ pub struct AppRig {
     restart_rate: Option<(String, f32)>,
     /// The picture fit (Fill, Zoom) such a restart keeps, for that video only.
     restart_zoom: Option<(String, crate::player::Zoom)>,
+    /// The picture size the zoom was cut from: another one (a quality change) needs a new cut.
+    zoom_size: (u32, u32),
     /// The last video restarted for a refused speed: refused again (engine B is the only engine
     /// for it), it goes back to 1x instead of restarting over and over (#62).
     speed_restarted: Option<String>,
@@ -827,6 +829,7 @@ impl AppRig {
             pins_account: String::new(),
             restart_rate: None,
             restart_zoom: None,
+            zoom_size: (0, 0),
             speed_restarted: None,
             quality_cap: None,
             quality_pick: None,
@@ -1882,6 +1885,13 @@ impl AppRig {
             if self.player_view.width > 0 && !self.mini.on && self.video_target == crate::mini::FULL {
                 if let Some((_, z)) = self.restart_zoom.take().filter(|(v, _)| *v == self.player_view.video_id) {
                     self.player.set_zoom(z);
+                }
+                let size = (self.player_view.width, self.player_view.height);
+                if size != self.zoom_size {
+                    self.zoom_size = size;
+                    if self.player_view.zoom != Default::default() {
+                        self.player.set_zoom(self.player_view.zoom);
+                    }
                 }
             }
         }
