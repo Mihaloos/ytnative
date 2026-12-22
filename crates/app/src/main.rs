@@ -1228,15 +1228,8 @@ fn mini_input(inputs: &mut Vec<plx_machine::machine::InputEvent<u32>>, rig: &mut
                     rig.save_settings();
                 }
             }
-            mini::Do::Pause(wcode) => {
-                let playing = rig.player_view.phase == player::Phase::Playing;
-                let toggle = match wcode {
-                    // (Not while it loads: a toggle then would pause it as it starts.)
-                    450 => matches!(rig.player_view.phase, player::Phase::Paused | player::Phase::Ended),
-                    72 => playing,
-                    _ => true,
-                };
-                if toggle {
+            mini::Do::Pause(_) => {
+                if rig.player_view.phase.takes_play_key() {
                     rig.mini_toggle_pause();
                 }
             }
@@ -1388,13 +1381,7 @@ fn media_key_over_overlay(wcode: u32, down: bool, rig: &mut AppRig, d: &Dispatch
     } else if down {
         rig.last_key_ms = rig.now_ms;
         // (One that ended plays again, as with the player's own button.)
-        let halted = matches!(rig.player_view.phase, player::Phase::Paused | player::Phase::Ended);
-        let toggle = match wcode {
-            450 => halted,
-            72 => !halted,
-            _ => true,
-        };
-        if toggle {
+        if rig.player_view.phase.takes_play_key() {
             rig.viewer_play_pause();
         }
     }

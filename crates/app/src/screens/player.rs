@@ -1385,14 +1385,8 @@ impl Machine<YtHost> for PlayerScreen {
                         Handled::Yes
                     }
                     (_, WCODE_PLAY) | (_, WCODE_PAUSE) | (_, WCODE_PLAYPAUSE) => {
-                        // Play plays and Pause pauses (a remote with both); held, once.
-                        let phase = &cx.views.player.phase;
-                        let act = match *wcode {
-                            WCODE_PLAY => !matches!(phase, Phase::Playing | Phase::Loading | Phase::Resolving),
-                            WCODE_PAUSE => !matches!(phase, Phase::Paused | Phase::Ended | Phase::Idle | Phase::Failed(_)),
-                            _ => true,
-                        };
-                        if *edge == Edge::Down && act {
+                        // All three do the same: play when stopped, pause when playing; held, once.
+                        if *edge == Edge::Down && cx.views.player.phase.takes_play_key() {
                             fx.push(Fx::App(YtFx::TogglePause));
                         }
                         self.show_hud(cx, fx);

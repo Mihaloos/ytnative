@@ -116,6 +116,14 @@ pub enum Phase {
     Failed(String),
 }
 
+impl Phase {
+    /// Whether the remote's Play, Pause and Play/Pause keys act now: all three play what is
+    /// stopped and pause what plays. A video still loading is about to play and is left to it.
+    pub fn takes_play_key(&self) -> bool {
+        !matches!(self, Phase::Resolving | Phase::Loading)
+    }
+}
+
 /// What the player shows around the video, fetched after playback starts.
 #[derive(Debug, Default, Clone)]
 pub struct Extras {
