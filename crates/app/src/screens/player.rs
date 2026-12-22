@@ -23,6 +23,8 @@ const T_HIDE: TimerId = TimerId(1);
 const T_TICK: TimerId = TimerId(2);
 /// OK held this long on a suggestion opens its menu (as on a card) instead of playing it.
 const T_SUGG_HOLD: TimerId = TimerId(3);
+/// OK held on the subtitles button ("Hold OK on the player's Subtitles button for the languages").
+const T_CC_HOLD: TimerId = TimerId(4);
 const SUGG_HOLD_MS: u32 = 500;
 
 const WCODE_PLAY: u32 = 450;
@@ -77,6 +79,8 @@ pub struct PlayerScreen {
     /// OK went down on this suggestion: it plays on release, or its menu opens when held. `true`
     /// once the menu opened (the release then does nothing).
     sugg_press: Option<(usize, bool)>,
+    /// OK went down on the subtitles button, which has a hold of its own ([`Self::ok_osd`]).
+    cc_press: bool,
     /// Screen dimming: the picture is dimmed now, and the last key press (views.now_ms clock).
     dimmed: bool,
     /// Opened, not drawn yet ([`STAYS_DARK`] is over with its first frame).
@@ -129,6 +133,7 @@ impl PlayerScreen {
             sugg_kind: RowKind::Suggestions,
             row_rects: Vec::new(),
             sugg_press: None,
+            cc_press: false,
             dimmed: false,
             fresh: false,
             last_key_ms: 0,
@@ -264,8 +269,9 @@ impl PlayerScreen {
 /// OSD buttons in two rows, as SmartTube lays them out.
 /// Above the seek bar: 0 play/pause, 1 previous, 2 next, 3 playback mode, 4 speed, 5 screen
 /// dimming, 6 chapters, 7 comments, 8 search. Below it: 9 options, 10 channel, 11 like,
-/// 12 dislike, 13 subtitles, 14 save to playlist, 15 subscribe, 16 video info, 17 SponsorBlock.
-const OSD_N: usize = 18;
+/// 12 dislike, 13 subtitles, 14 save to playlist, 15 subscribe, 16 video info, 17 SponsorBlock,
+/// and, when switched on in the settings, 18 quality and 19 video zoom ([`osd_row`]).
+const OSD_N: usize = 20;
 const OSD_ROW_B: usize = 9;
 const OSD_PLAY: usize = 0;
 const OSD_PREV: usize = 1;
@@ -285,6 +291,8 @@ const OSD_SAVE: usize = 14;
 const OSD_SUBSCRIBE: usize = 15;
 const OSD_INFO: usize = 16;
 const OSD_SB: usize = 17;
+const OSD_QUALITY: usize = 18;
+const OSD_ZOOM: usize = 19;
 /// Vertical layout of the controls.
 const ROW_A_Y: f32 = 806.0;
 
@@ -362,8 +370,19 @@ const ROW_B_Y: f32 = 930.0;
 const BTN: f32 = 64.0;
 const BTN_PITCH: f32 = 84.0;
 
-fn osd_button(i: usize) -> Rect {
-    let (col, y) = if i < OSD_ROW_B { (i, ROW_A_Y) } else { (i - OSD_ROW_B, ROW_B_Y) };
+/// The buttons of the row button `i` is in, left to right: the optional ones only when chosen.
+fn osd_row(i: usize, s: &crate::settings::Settings) -> Vec<usize> {
+    let all = if i < OSD_ROW_B { 0..OSD_ROW_B } else { OSD_ROW_B..OSD_N };
+    all.filter(|&b| (b != OSD_QUALITY || s.quality_button) && (b != OSD_ZOOM || s.zoom_button)).collect()
+}
+
+/// Where button `i` is; `None` when it is not shown.
+fn osd_button(i: usize, s: &crate::settings::Settings) -> Option<Rect> {
+    let col = osd_row(i, s).iter().position(|&b| b == i)?;
+    Some(osd_place(col, if i < OSD_ROW_B { ROW_A_Y } else { ROW_B_Y }))
+}
+
+fn osd_place(col: usize, y: f32) -> Rect {
     Rect::new(96.0 + col as f32 * BTN_PITCH, y, BTN, BTN)
 }
 
@@ -381,8 +400,9 @@ fn kids_off(cx: &Cx<'_, YtHost>, i: usize) -> bool {
 /// YouTube style: its one row of controls, left to right (the OSD ids they act as).
 fn yt_order(cx: &Cx<'_, YtHost>) -> Vec<usize> {
     let child = cx.views.store.settings.child_mode;
-    [OSD_CHANNEL, OSD_INFO, OSD_SUBSCRIBE, OSD_PREV, OSD_PLAY, OSD_NEXT, OSD_LIKE, OSD_DISLIKE, OSD_COMMENTS, OSD_SAVE, OSD_CC, OSD_OPTIONS]
+    [OSD_CHANNEL, OSD_INFO, OSD_SUBSCRIBE, OSD_PREV, OSD_PLAY, OSD_NEXT, OSD_LIKE, OSD_DISLIKE, OSD_COMMENTS, OSD_SAVE, OSD_CC, OSD_QUALITY, OSD_ZOOM, OSD_OPTIONS]
         .into_iter()
+        .filter(|&i| osd_button(i, &cx.views.store.settings).is_some())
         .filter(|&i| !(child && i == OSD_COMMENTS) && !kids_off(cx, i))
         .collect()
 }
@@ -641,6 +661,25 @@ impl PlayerScreen {
         rows(cx, &self.video_id).iter().position(|k| *k == self.sugg_kind)
     }
 
+    /// OK (or the pointer's button) went down on OSD button `i`. The subtitles button waits for the
+    /// release when it has a hold of its own: a short press switches, a held one opens the languages.
+    fn ok_osd(&mut self, i: usize, cx: &Cx<'_, YtHost>, fx: &mut Effects<'_, YtHost>) {
+        if i == OSD_CC && cx.views.store.settings.subtitle_hold && !cx.views.player.captions.is_empty() {
+            self.remember(i);
+            self.cc_press = true;
+            fx.push(Fx::Timer { id: T_CC_HOLD, after_ms: SUGG_HOLD_MS });
+        } else {
+            self.press_osd(i, cx, fx);
+        }
+    }
+
+    /// The subtitles' languages, over the player; back on the button when they close.
+    fn open_subtitles(&mut self, fx: &mut Effects<'_, YtHost>) {
+        self.osd_sel = None;
+        self.osd_back = Some(OSD_CC);
+        fx.push(Fx::Nav(NavOp::Present(YtArg::SubtitleMenu)));
+    }
+
     /// OSD button `i` pressed (pointer or OK); see [`osd_button`] for the order.
     fn press_osd(&mut self, i: usize, cx: &Cx<'_, YtHost>, fx: &mut Effects<'_, YtHost>) {
         self.remember(i);
@@ -659,8 +698,8 @@ impl PlayerScreen {
     /// either row, as SmartTube does (`osd_mem`, #51).
     fn remember(&mut self, i: usize) {
         if i < OSD_N {
-            let col = i % OSD_ROW_B;
-            self.osd_mem = (col, OSD_ROW_B + col);
+            // (The optional buttons lie beyond the upper row's end: up from them is its last.)
+            self.osd_mem = if i < OSD_ROW_B { (i, OSD_ROW_B + i) } else { ((i - OSD_ROW_B).min(OSD_ROW_B - 1), i) };
         }
     }
 
@@ -747,6 +786,17 @@ impl PlayerScreen {
                     fx.push(Fx::App(YtFx::Toast(if on { "Screen dimming on".into() } else { "Screen dimming off".into() })));
                 }
                 fx.invalidate(plx_machine::present::Provenance::Input);
+            }
+            OSD_QUALITY if st.qualities.len() >= 2 => {
+                self.osd_sel = None;
+                fx.push(Fx::Nav(NavOp::Present(YtArg::QualityMenu)));
+            }
+            OSD_QUALITY => fx.push(Fx::App(YtFx::Toast(format!("{}: {}", crate::i18n::tr("Quality"), crate::i18n::tr("only one"))))),
+            // Steps through the fits, naming the new one.
+            OSD_ZOOM => {
+                let next = st.zoom.step(1);
+                fx.push(Fx::App(YtFx::Toast(next.label().into())));
+                fx.push(Fx::App(YtFx::SetZoom(next)));
             }
             OSD_SB => {
                 let on = !cx.views.store.settings.sponsorblock;
@@ -849,6 +899,7 @@ impl Machine<YtHost> for PlayerScreen {
             ScreenEvent::Cover => {
                 self.covered = true;
                 self.minimize_at = None;
+                self.cc_press = false;
                 Handled::No
             }
             ScreenEvent::Uncover => {
@@ -888,6 +939,13 @@ impl Machine<YtHost> for PlayerScreen {
                         self.sugg_press = Some((s, true));
                         fx.push(Fx::Nav(NavOp::Present(YtArg::SuggestionMenu(it.id.clone()))));
                     }
+                }
+                Handled::Yes
+            }
+            // OK held on the subtitles button: the languages.
+            ScreenEvent::Timer(T_CC_HOLD) => {
+                if std::mem::take(&mut self.cc_press) && !self.covered {
+                    self.open_subtitles(fx);
                 }
                 Handled::Yes
             }
@@ -1000,7 +1058,8 @@ impl Machine<YtHost> for PlayerScreen {
                 } else if yt {
                     self.yt_rects.iter().find(|(_, r)| r.contains(x, y)).map(|(i, _)| *i)
                 } else {
-                    (0..OSD_N).find(|i| osd_button(*i).contains(x, y))
+                    let s = &cx.views.store.settings;
+                    (0..OSD_N).find(|i| osd_button(*i, s).is_some_and(|r| r.contains(x, y)))
                 };
                 // A card of the rows being browsed: it plays (the playlist's Shuffle switches).
                 if self.sugg_sel.is_some() {
@@ -1015,7 +1074,7 @@ impl Machine<YtHost> for PlayerScreen {
                 let bar = if yt { self.yt_bar } else { Rect::new(96.0, 900.0, 1728.0, 8.0) };
                 let on_bar = !rows_full && (bar.y - 24.0..=bar.y + 40.0).contains(&y) && (bar.x..=bar.x + bar.w).contains(&x);
                 if let Some(i) = hit.filter(|_| self.hud) {
-                    self.press_osd(i, cx, fx);
+                    self.ok_osd(i, cx, fx);
                     // Not after the screen dim, which hid them.
                     if self.hud {
                         self.show_hud(cx, fx);
@@ -1096,6 +1155,18 @@ impl Machine<YtHost> for PlayerScreen {
                         return Handled::Yes;
                     }
                 }
+                // OK let go on the subtitles button before it counted as held: on or off. Switched on
+                // for a video that has none in the chosen language, the languages open instead.
+                if *key == Key::Ok && *edge == Edge::Up && std::mem::take(&mut self.cc_press) {
+                    fx.push(Fx::CancelTimer(T_CC_HOLD));
+                    let on = cx.views.store.settings.subtitles;
+                    match cc_switch(on, super::menu::subtitle_choices(cx).0, &cx.views.store.settings) {
+                        Some(lang) => super::menu::set_subtitles(lang, fx),
+                        None => self.open_subtitles(fx),
+                    }
+                    self.show_hud(cx, fx);
+                    return Handled::Yes;
+                }
                 // Held OK is one press: its repeats would pause and play over and over.
                 if *key == Key::Ok && *edge == Edge::Repeat {
                     return Handled::Yes;
@@ -1166,7 +1237,7 @@ impl Machine<YtHost> for PlayerScreen {
                             self.enter_rows(cx);
                         }
                         Key::Ok => {
-                            self.press_osd(sel, cx, fx);
+                            self.ok_osd(sel, cx, fx);
                             // The screen dim hid the controls: they stay hidden.
                             if !self.hud {
                                 return Handled::Yes;
@@ -1185,15 +1256,19 @@ impl Machine<YtHost> for PlayerScreen {
                     return Handled::Yes;
                 }
                 if let Some(sel) = self.osd_sel.filter(|_| !transport) {
-                    let row = if sel < OSD_ROW_B { 0..OSD_ROW_B } else { OSD_ROW_B..OSD_N };
+                    let row = osd_row(sel, &cx.views.store.settings);
+                    // (A button switched off meanwhile: from the row's end.)
+                    let at = row.iter().position(|&b| b == sel).unwrap_or(row.len() - 1);
                     match key {
                         Key::Left => {
-                            self.osd_sel = Some(sel.saturating_sub(1).max(row.start));
-                            self.remember(sel.saturating_sub(1).max(row.start));
+                            let to = row[at.saturating_sub(1)];
+                            self.osd_sel = Some(to);
+                            self.remember(to);
                         }
                         Key::Right => {
-                            self.osd_sel = Some((sel + 1).min(row.end - 1));
-                            self.remember((sel + 1).min(row.end - 1));
+                            let to = row[(at + 1).min(row.len() - 1)];
+                            self.osd_sel = Some(to);
+                            self.remember(to);
                         }
                         // The seek bar lies between the two rows, as in SmartTube: Down from the
                         // upper row and Up from the lower one go to it.
@@ -1206,7 +1281,7 @@ impl Machine<YtHost> for PlayerScreen {
                             self.enter_rows(cx);
                         }
                         Key::Ok => {
-                            self.press_osd(sel, cx, fx);
+                            self.ok_osd(sel, cx, fx);
                             // The screen dim hid the controls: they stay hidden.
                             if !self.hud {
                                 return Handled::Yes;
@@ -1399,7 +1474,8 @@ impl Machine<YtHost> for PlayerScreen {
                         // SmartTube style, on the seek bar: down to the lower row of buttons; on
                         // hidden controls: shown on the lower row (#42), in the column of the
                         // button last focused on either row (#48, #51).
-                        self.osd_sel = Some(self.osd_mem.1);
+                        let to = self.osd_mem.1;
+                        self.osd_sel = Some(if osd_button(to, &cx.views.store.settings).is_some() { to } else { OSD_SB });
                         self.show_hud(cx, fx);
                         Handled::Yes
                     }
@@ -1826,10 +1902,12 @@ impl Screen<YtHost> for PlayerScreen {
                 Kind::Bell,
                 Kind::Info,
                 Kind::Shield,
+                Kind::Hd,
+                Kind::Expand,
             ];
             let chapters = has_chapters(cx);
             for (i, k) in kinds.iter().enumerate() {
-                let b = osd_button(i);
+                let Some(b) = osd_button(i, s) else { continue };
                 let hot = self.pointer.is_some_and(|(x, y)| b.contains(x, y)) || self.osd_sel == Some(i);
                 let off = (i == OSD_CHAPTERS && !chapters)
                     || (i == OSD_SEARCH && s.child_mode)
@@ -1843,6 +1921,8 @@ impl Screen<YtHost> for PlayerScreen {
                     OSD_SUBSCRIBE => subscribed,
                     OSD_SAVE => saved,
                     OSD_SB => s.sponsorblock,
+                    OSD_QUALITY => st.quality_pick != 0,
+                    OSD_ZOOM => st.zoom != Default::default(),
                     OSD_SPEED => (st.rate - 1.0).abs() > 0.01 && st.rate > 0.0,
                     OSD_REPEAT => s.playback_mode != PlaybackMode::PlayNext,
                     OSD_DIM => self.dimmed || s.screen_off_armed,
@@ -2196,7 +2276,11 @@ impl PlayerScreen {
         .into_iter()
         .filter(|(i, _, _)| !(child && *i == OSD_COMMENTS) && !kids_off(cx, *i))
         .collect();
-        let group_b = [(OSD_CC, Kind::Cc, false), (OSD_OPTIONS, Kind::Gear, false)];
+        let group_b: Vec<(usize, Kind, bool)> = [(OSD_CC, Kind::Cc), (OSD_QUALITY, Kind::Hd), (OSD_ZOOM, Kind::Expand), (OSD_OPTIONS, Kind::Gear)]
+            .into_iter()
+            .filter(|(i, _)| osd_button(*i, s).is_some())
+            .map(|(i, k)| (i, k, false))
+            .collect();
         const PAD: f32 = 4.0;
         let gw = |n: usize| n as f32 * B + 2.0 * PAD;
         let bx = 1824.0 - gw(group_b.len());
@@ -2363,6 +2447,37 @@ fn fit_byline(
         v = None;
     }
     (v, a, sb)
+}
+
+#[cfg(test)]
+mod button_tests {
+    use super::*;
+    use crate::settings::Settings;
+
+    #[test]
+    fn the_optional_buttons_show_only_when_chosen() {
+        let mut s = Settings::default();
+        assert!(osd_button(OSD_QUALITY, &s).is_none() && osd_button(OSD_ZOOM, &s).is_none());
+        assert_eq!(osd_row(OSD_CC, &s).last(), Some(&OSD_SB));
+        s.zoom_button = true;
+        let after_sb = osd_button(OSD_ZOOM, &s).unwrap().x;
+        assert_eq!(after_sb, osd_button(OSD_SB, &s).unwrap().x + BTN_PITCH, "no gap for the other one");
+        s.quality_button = true;
+        assert_eq!(osd_button(OSD_QUALITY, &s).unwrap().x, after_sb);
+        assert_eq!(osd_row(OSD_PLAY, &s).len(), OSD_ROW_B);
+    }
+
+    #[test]
+    fn a_short_press_switches_the_subtitles() {
+        let mut s = Settings { subtitle_language: "en".into(), subtitle_auto_translate: false, ..Default::default() };
+        let of = |l: &[&str]| std::iter::once(("Off".to_string(), None)).chain(l.iter().map(|l| (l.to_string(), Some(l.to_string())))).collect::<Vec<_>>();
+        assert_eq!(cc_switch(true, of(&["en", "de"]), &s), Some(None));
+        assert_eq!(cc_switch(false, of(&["en", "de"]), &s), Some(Some("en".into())));
+        assert_eq!(cc_switch(false, of(&["fr"]), &s), Some(Some("fr".into())), "the only one there is");
+        assert_eq!(cc_switch(false, of(&["fr", "de"]), &s), None, "the viewer picks");
+        s.subtitle_auto_translate = true;
+        assert_eq!(cc_switch(false, of(&["fr", "de"]), &s), Some(Some("en".into())));
+    }
 }
 
 #[cfg(test)]
@@ -2636,6 +2751,21 @@ fn no_info(cx: &Cx<'_, YtHost>) -> bool {
     cx.views.player.extras.watch.as_ref().is_some_and(|w| w.description.trim().is_empty() && w.chapters.is_empty())
 }
 
+/// What a short press on the subtitles button does when it has a hold of its own: `Some(None)` off,
+/// `Some(language)` on in it; `None` when the chosen language is not there (the viewer picks).
+fn cc_switch(on: bool, choices: Vec<(String, Option<String>)>, s: &crate::settings::Settings) -> Option<Option<String>> {
+    if on {
+        return Some(None);
+    }
+    let langs: Vec<String> = choices.into_iter().filter_map(|(_, l)| l).collect();
+    if let [only] = &langs[..] {
+        return Some(Some(only.clone()));
+    }
+    let base = |l: &str| crate::i18n::known_language(l).split('-').next().unwrap_or(l).to_string();
+    let there = langs.iter().any(|l| base(l) == base(&s.subtitle_language)) || s.subtitle_auto_translate;
+    there.then(|| Some(s.subtitle_language.clone()))
+}
+
 fn osd_name(i: usize) -> &'static str {
     crate::i18n::tr(match i {
         OSD_PLAY => "Play / pause",
@@ -2655,6 +2785,8 @@ fn osd_name(i: usize) -> &'static str {
         OSD_SAVE => "Save to playlist",
         OSD_SUBSCRIBE => "Subscribe",
         OSD_INFO => "Video info",
+        OSD_QUALITY => "Quality",
+        OSD_ZOOM => "Video zoom",
         _ => "SponsorBlock",
     })
 }

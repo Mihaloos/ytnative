@@ -68,6 +68,8 @@ pub enum YtArg {
     SpeedMenu,
     /// The player's subtitles button: off, or one of the video's subtitle languages.
     SubtitleMenu,
+    /// The player's quality button: the qualities the video has.
+    QualityMenu,
     /// The subscribe button of a subscribed channel: its notification bell (all, personalized,
     /// none) and Unsubscribe, as YouTube's button offers them.
     BellMenu,
@@ -136,6 +138,7 @@ impl ScreenArg for YtArg {
             YtArg::Chapters => 16,
             YtArg::SpeedMenu => 17,
             YtArg::SubtitleMenu => 38,
+            YtArg::QualityMenu => 47,
             YtArg::BellMenu => 34,
             YtArg::NameEntry(_) => 18,
             YtArg::SuggestionMenu(_) => 19,
@@ -436,6 +439,7 @@ impl Mounter<YtHost> for Mount {
             YtArg::PlayerMenu => Box::new(screens::menu::MenuScreen::player(entry, cx)),
             YtArg::SpeedMenu => Box::new(screens::menu::MenuScreen::speeds(entry, cx)),
             YtArg::SubtitleMenu => Box::new(screens::menu::MenuScreen::subtitles(entry, cx)),
+            YtArg::QualityMenu => Box::new(screens::menu::MenuScreen::qualities(entry, cx)),
             YtArg::BellMenu => Box::new(screens::menu::MenuScreen::bell(entry, cx)),
             YtArg::UpdatePrompt => Box::new(screens::menu::MenuScreen::update(entry)),
             YtArg::WhatsNew => Box::new(screens::whats_new::WhatsNewScreen::new(entry)),
@@ -3895,7 +3899,13 @@ impl Rig<YtHost> for AppRig {
                     self.start_video(from, v, playlist);
                 }
             }
-            YtFx::SetZoom(z) => self.player.set_zoom(z),
+            YtFx::SetZoom(z) => {
+                if self.player.can_zoom() {
+                    self.player.set_zoom(z);
+                } else {
+                    self.store.toast("Not available".to_string(), self.now_ms);
+                }
+            }
             // The mini player's window is placed by the host alone.
             YtFx::VideoRect(_) if self.mini.on => {}
             YtFx::VideoRect(r) => self.video_target = r.map_or([0.0, 0.0, 1920.0, 1080.0], |r| r.map(|v| v as f32)),

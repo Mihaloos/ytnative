@@ -1,2 +1,4 @@
 - New: with the screen dimming at 100% (or dimming after a timeout), the screen stays dark when the next video starts by itself, until you press a key. Thanks @rabbitprotocol for the suggestion (#82)
 - Fixed: "Video zoom" (Fill the screen, Zoom in) did not change the picture (webOS 5 and newer). Thanks @Sath8896 for the report (#83)
+- New: optional Quality and Video zoom buttons among the player's controls; both are off until you switch them on in Settings > Playback. Thanks @Sath8896 for the suggestion (#83)
+- New: Settings > Subtitles > "Hold OK on the player's Subtitles button for the languages" (off by default): a short press then switches subtitles on or off, and holding OK opens the list of languages. Thanks @Sath8896 for the suggestion (#83)

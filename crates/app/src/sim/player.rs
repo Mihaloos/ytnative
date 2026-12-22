@@ -138,6 +138,10 @@ impl Player {
         }
     }
 
+    pub fn can_zoom(&self) -> bool {
+        true
+    }
+
     pub fn set_zoom(&mut self, zoom: crate::player::Zoom) {
         self.status.lock().unwrap().zoom = zoom;
     }

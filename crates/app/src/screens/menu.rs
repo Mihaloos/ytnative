@@ -139,6 +139,8 @@ enum Act {
     SetSpeed(f32),
     /// The player's subtitles: in this language, or off.
     SetSubtitles(Option<String>),
+    /// The playing video in this quality (its height; 0: automatic).
+    SetQuality(u32),
     /// The bell menu: this notification choice (`SUBSCRIPTION_NOTIFICATION_STATE_*`) and the
     /// name it is shown by.
     SetBell(String, &'static str),
@@ -804,6 +806,22 @@ impl MenuScreen {
         m
     }
 
+    /// The player's quality button: Automatic and the video's qualities, the current one ticked.
+    pub fn qualities(entry: EntryId, cx: &Cx<'_, YtHost>) -> Self {
+        let st = cx.views.player;
+        let (v, cur) = video_quality_choices(st);
+        let heights = std::iter::once(0).chain(st.qualities.iter().map(|q| q.0));
+        let acts = v
+            .into_iter()
+            .zip(heights)
+            .enumerate()
+            .map(|(i, (label, h))| (if i == cur { format!("{label}  \u{2713}") } else { label }, Act::SetQuality(h)))
+            .collect();
+        let m = Self::make(entry, tr("Quality").to_string(), acts);
+        m.refocus.set(Some(cur));
+        m
+    }
+
     pub fn player(entry: EntryId, cx: &Cx<'_, YtHost>) -> Self {
         let st = cx.views.player;
         let mut acts = Vec::new();
@@ -951,11 +969,7 @@ impl MenuScreen {
             }
             Act::ZoomMode => format!(
                 "\u{2039}  {}  \u{203A}",
-                crate::i18n::tr(match cx.views.player.zoom {
-                    crate::player::Zoom::Fit => "Fit to screen",
-                    crate::player::Zoom::Fill => "Fill the screen",
-                    crate::player::Zoom::Zoom => "Zoom in",
-                })
+                crate::i18n::tr(cx.views.player.zoom.label())
             ),
             Act::Sleep => match cx.views.store.sleep {
                 Some(t) => format!("{}  \u{203A}", t.left_label(cx.views.now_ms)),
@@ -1184,10 +1198,7 @@ impl MenuScreen {
                 }
             }
             Act::ZoomMode => {
-                use crate::player::Zoom;
-                const Z: &[Zoom] = &[Zoom::Fit, Zoom::Fill, Zoom::Zoom];
-                let i = Z.iter().position(|z| *z == cx.views.player.zoom).unwrap_or(0) as i32;
-                fx.push(Fx::App(YtFx::SetZoom(Z[((i + dir).rem_euclid(3)) as usize])));
+                fx.push(Fx::App(YtFx::SetZoom(cx.views.player.zoom.step(dir))));
             }
             Act::MaxQuality => {
                 let act = act.clone();
@@ -1372,6 +1383,12 @@ impl MenuScreen {
             }
             Act::SetSubtitles(lang) => {
                 set_subtitles(lang.clone(), fx);
+                fx.push(Fx::Nav(NavOp::Dismiss(self.list.entry)));
+            }
+            Act::SetQuality(h) => {
+                if *h != cx.views.player.quality_pick {
+                    fx.push(Fx::App(YtFx::SetQuality(*h)));
+                }
                 fx.push(Fx::Nav(NavOp::Dismiss(self.list.entry)));
             }
             Act::SetSpeed(r) => {

@@ -57,6 +57,24 @@ pub enum Zoom {
     Zoom,
 }
 
+impl Zoom {
+    pub const ALL: [Zoom; 3] = [Zoom::Fit, Zoom::Fill, Zoom::Zoom];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Zoom::Fit => "Fit to screen",
+            Zoom::Fill => "Fill the screen",
+            Zoom::Zoom => "Zoom in",
+        }
+    }
+
+    /// The fit `by` steps on, round the three.
+    pub fn step(self, by: i32) -> Zoom {
+        let i = Self::ALL.iter().position(|z| *z == self).unwrap_or(0) as i32;
+        Self::ALL[(i + by).rem_euclid(3) as usize]
+    }
+}
+
 /// The part `[x, y, w, h]` of a `w`x`h` picture that `zoom` shows, in even pixels.
 #[cfg_attr(windows, allow(dead_code))]
 fn zoom_crop(zoom: Zoom, w: i32, h: i32) -> [i32; 4] {
@@ -719,6 +737,11 @@ impl Player {
         if ok == 0 {
             crate::log(&format!("player: video rect {x},{y} {w}x{h} refused"));
         }
+    }
+
+    /// Whether the picture can be cropped (not on webOS 4's ACB plane).
+    pub fn can_zoom(&self) -> bool {
+        !self.acb
     }
 
     /// Picture fit: re-places the exported window with a cropped source rectangle.

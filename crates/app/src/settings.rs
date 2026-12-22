@@ -408,6 +408,13 @@ pub struct Settings {
     pub audio_delay_ms: i32,
     /// Seeking moves a target on the seek bar; OK jumps there, BACK cancels (off: at once).
     pub seek_confirm: bool,
+    /// A button for the video's quality among the player's controls (#83).
+    pub quality_button: bool,
+    /// A button for the video zoom among the player's controls (#83).
+    pub zoom_button: bool,
+    /// The player's subtitles button switches them on and off; held, it opens the languages
+    /// (off: a press opens them when there are several) (#83).
+    pub subtitle_hold: bool,
     /// The new chapter's title, briefly, when playback enters it.
     pub chapter_notification: bool,
     /// The look of the player's controls.
@@ -653,6 +660,9 @@ impl Default for Settings {
             channel_keys: KeyPair::Video,
             ff_keys: KeyPair::Seek,
             seek_confirm: false,
+            quality_button: false,
+            zoom_button: false,
+            subtitle_hold: false,
             audio_delay_ms: 0,
             chapter_notification: false,
             player_style: PlayerStyle::SmartTube,

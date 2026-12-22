@@ -354,6 +354,8 @@ fn all_items(page: SettingsPage, s: &Settings) -> Vec<Item> {
                 s.engine = if s.engine == "auto" { "system".into() } else { "auto".into() }
             }),
             Opt("Player style", |s| s.player_style.label().into(), |s, d| s.player_style = cycle(PlayerStyle::ALL, s.player_style, d)),
+            Opt("Quality button in the player", |s| on_off(s.quality_button), |s, _| s.quality_button = !s.quality_button),
+            Opt("Video zoom button in the player", |s| on_off(s.zoom_button), |s, _| s.zoom_button = !s.zoom_button),
             Opt("When a video ends", |s| s.playback_mode.label().into(), |s, d| s.playback_mode = cycle(PlaybackMode::ALL, s.playback_mode, d)),
             Opt("Mini player", |s| on_off(s.mini_player), |s, _| s.mini_player = !s.mini_player),
             Opt("Default speed", |s| format!("{}x", s.speed), |s, d| {
@@ -406,6 +408,7 @@ fn all_items(page: SettingsPage, s: &Settings) -> Vec<Item> {
                 |s| language_name(&s.subtitle_language),
                 |s, d| cycle_lang(&language_codes(), &mut s.subtitle_language, d),
             ),
+            Opt("Hold OK on the player's Subtitles button for the languages", |s| on_off(s.subtitle_hold), |s, _| s.subtitle_hold = !s.subtitle_hold),
             Opt("Subtitles per channel", |s| on_off(s.subtitles_per_channel), |s, _| s.subtitles_per_channel = !s.subtitles_per_channel),
             Opt("Auto-translate when missing", |s| on_off(s.subtitle_auto_translate), |s, _| s.subtitle_auto_translate = !s.subtitle_auto_translate),
             Opt("Size", |s| s.subtitle_size.to_string(), |s, d| s.subtitle_size = cycle(&[32, 38, 44, 52, 60, 72], s.subtitle_size, d)),

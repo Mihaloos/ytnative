@@ -1334,6 +1334,7 @@ pub mod icon {
     const SEARCH: &str = r##"<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>"##;
     const USER: &str = r##"<path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>"##;
     const PIN: &str = r##"<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>"##;
+    const HD: &str = r##"<path d="M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z"/><path d="M6.5 9v6"/><path d="M11 9v6"/><path d="M6.5 12H11"/><path d="M14 9v6h1.3a2.2 2.2 0 0 0 2.2-2.2v-1.6A2.2 2.2 0 0 0 15.3 9z"/>"##;
     const STAR: &str = r##"<path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/>"##;
     const FOLDER: &str = r##"<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>"##;
     const CIRCLE_PLAY: &str = r##"<circle cx="12" cy="12" r="10"/><path d="M10 8l6 4-6 4z"/>"##;
@@ -1407,6 +1408,8 @@ pub mod icon {
         Expand,
         /// Pinned to the sidebar.
         Pin,
+        /// The player's quality button.
+        Hd,
     }
 
     fn svg(k: Kind, filled: bool) -> &'static str {
@@ -1418,7 +1421,7 @@ pub mod icon {
                 THUMB_UP, THUMB_DOWN, CHAT, GEAR, PLAY, PAUSE, PREV, NEXT, LIST, HOME, FLAME, SUBS, USERS, HISTORY, LIBRARY, MUSIC, GAMEPAD,
                 NEWS, MIC, LIVE, FILM, TROPHY, TRENDING, SEARCH, USER, STAR, FOLDER, REPEAT, REPEAT1, AUTOPLAY, PAUSE_END, GAUGE,
                 LIST_PLUS, BELL, INFO, SHIELD, SCREEN_OFF, CLOCK, LIST_END, SHUFFLE, LIST_REVERSE, LEAVE, CIRCLE_PLAY, CAPTIONS, FILTER,
-                MONITOR, CAST, CHEVRON, CLOSE, EXPAND, PIN,
+                MONITOR, CAST, CHEVRON, CLOSE, EXPAND, PIN, HD,
             ] {
                 v.push(format!("{HEAD}{body}</svg>"));
                 v.push(format!("{}{body}</svg>", HEAD.replace(r##"fill="none""##, r##"fill="#ffffff""##)));
@@ -1477,6 +1480,7 @@ pub mod icon {
             Kind::Close => 96,
             Kind::Expand => 98,
             Kind::Pin => 100,
+            Kind::Hd => 102,
         };
         &all[i + filled as usize]
     }
