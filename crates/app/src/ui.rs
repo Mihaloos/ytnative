@@ -522,6 +522,11 @@ pub fn set_black_background(on: bool) {
     plx_gfx::gfx::tokens::set_clear_app(GROUND);
 }
 
+/// The ground pages fade through, for this frame: black whatever the setting when `dark`.
+pub fn ground_black(dark: bool) {
+    plx_gfx::gfx::tokens::set_clear_black(dark || BLACK_BG.load(std::sync::atomic::Ordering::Relaxed));
+}
+
 /// The page background: the app's ground, or true black (OLED setting).
 pub fn bg_rgb() -> (f32, f32, f32) {
     if BLACK_BG.load(std::sync::atomic::Ordering::Relaxed) {

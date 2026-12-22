@@ -79,6 +79,8 @@ pub struct PlayerScreen {
     sugg_press: Option<(usize, bool)>,
     /// Screen dimming: the picture is dimmed now, and the last key press (views.now_ms clock).
     dimmed: bool,
+    /// Opened, not drawn yet ([`STAYS_DARK`] is over with its first frame).
+    fresh: bool,
     last_key_ms: u32,
     /// Pointer jitter guard (see the Pointer event).
     ptr_quiet: bool,
@@ -128,6 +130,7 @@ impl PlayerScreen {
             row_rects: Vec::new(),
             sugg_press: None,
             dimmed: false,
+            fresh: false,
             last_key_ms: 0,
             ptr_quiet: false,
             ptr_anchor: None,
@@ -403,11 +406,37 @@ thread_local! {
     static PLAYED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The next player was started by this one (end of video, next / previous), not opened.
     static MOVED_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The video that starts on a screen the dimming has dark: it stays so until a key (#82).
+    static STAYS_DARK: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// The player opened last: the one it replaced goes after it and must not take back the
+    /// dimming the new one published.
+    static NEWEST: std::cell::Cell<Option<EntryId>> = const { std::cell::Cell::new(None) };
+}
+
+/// `video_id` follows by itself in a player of its own (the next video, or the same one started
+/// again): a dim that a key lifts carries over to it. `dim`: [`ui::player_dim`]. (A partial dim
+/// switched on at once has its setting for that.)
+pub fn carry_dim(video_id: &str, dim: (f32, bool)) {
+    let dark = dim.0 > 0.0 && dim.1;
+    STAYS_DARK.with(|d| *d.borrow_mut() = dark.then(|| video_id.to_string()));
+}
+
+/// Whether the player opening for `video_id` starts dark. (Kept until that player has drawn:
+/// [`dark`] covers the change of pages between the two.)
+fn starts_dark(video_id: &str) -> bool {
+    STAYS_DARK.with(|d| d.borrow().as_deref() == Some(video_id))
+}
+
+/// The player's screen is black, or stays so while one player gives way to the next: nothing may
+/// shine through between the two.
+pub fn dark() -> bool {
+    ui::player_dim().0 >= 1.0 || STAYS_DARK.with(|d| d.borrow().is_some())
 }
 
 /// The player moves on to another video (replacing itself).
 fn go_to(video_id: String, playlist: Option<String>, fx: &mut Effects<'_, YtHost>) {
     MOVED_ON.with(|m| m.set(true));
+    carry_dim(&video_id, ui::player_dim());
     fx.push(Fx::Nav(NavOp::Replace(YtArg::Player { video_id, playlist })));
 }
 
@@ -791,9 +820,14 @@ impl Machine<YtHost> for PlayerScreen {
                 }
                 self.last_key_ms = cx.views.now_ms;
                 let s = &cx.views.store.settings;
-                self.dimmed = s.screen_off_armed && s.screen_off_timeout_secs == 0 && s.screen_off_dimming < 100;
-                // A video that follows another starts without the controls unless asked for.
-                if MOVED_ON.with(|m| m.replace(false)) && !cx.views.store.settings.hud_on_next_video {
+                let dark = starts_dark(&self.video_id);
+                self.fresh = true;
+                NEWEST.with(|n| n.set(Some(self.entry)));
+                self.dimmed = dark || (s.screen_off_armed && s.screen_off_timeout_secs == 0 && s.screen_off_dimming < 100);
+                // A video that follows another starts without the controls unless asked for, and
+                // always on a dark screen.
+                let moved_on = MOVED_ON.with(|m| m.replace(false));
+                if dark || (moved_on && !cx.views.store.settings.hud_on_next_video) {
                     self.hud = false;
                     // No button stays selected under hidden controls: the keys would go to it
                     // (OK toggling pause, Left / Right not seeking) instead of the player.
@@ -807,7 +841,9 @@ impl Machine<YtHost> for PlayerScreen {
                 // instead if it cannot). Left any other way: it stops.
                 let minimize = crate::mini::leaves_minimized(self.minimize_at.take(), cx.views.now_ms);
                 fx.push(Fx::App(if minimize { YtFx::Minimize } else { YtFx::Stop }));
-                ui::set_player_dim(0, false);
+                if NEWEST.with(|n| n.get()) == Some(self.entry) {
+                    ui::set_player_dim(0, false);
+                }
                 Handled::Yes
             }
             ScreenEvent::Cover => {
@@ -1419,9 +1455,20 @@ impl Screen<YtHost> for PlayerScreen {
         let cx = f.cx;
         let st = cx.views.player;
         // For a panel over the video (the live chat), drawn after this, to dim with the picture.
-        {
+        // (Not by a player drawn ahead of its opening.)
+        if NEWEST.with(|n| n.get()) == Some(self.entry) {
             let s = &cx.views.store.settings;
             ui::set_player_dim(if self.dimmed { s.screen_off_dimming } else { 0 }, ui::key_lifts_dim(s.screen_off_dimming, s.screen_off_timeout_secs));
+            if std::mem::take(&mut self.fresh) {
+                STAYS_DARK.with(|d| d.borrow_mut().take());
+            }
+        }
+        // Screen dimming: black over the picture (and its subtitles) at the chosen amount. A
+        // switched-off screen shows nothing at all, not even while a video loads.
+        let dim_alpha = if self.dimmed { cx.views.store.settings.screen_off_dimming.min(100) as f32 / 100.0 } else { 0.0 };
+        if dim_alpha >= 1.0 {
+            ui::fill(p, Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, [0.0, 0.0, 0.0, 1.0]);
+            return;
         }
         // Status in the middle while there is no picture yet / on failure.
         let centre = match &st.phase {
@@ -1483,12 +1530,6 @@ impl Screen<YtHost> for PlayerScreen {
             crate::ambient::draw(p, st, cx.views.store.settings.ambient_mode && !st.audio_only, cx.views.now_ms);
         }
         let ex = st.extras.clone();
-        // Screen dimming: black over the picture (and its subtitles) at the chosen amount.
-        let dim_alpha = if self.dimmed { cx.views.store.settings.screen_off_dimming.min(100) as f32 / 100.0 } else { 0.0 };
-        if dim_alpha >= 1.0 {
-            ui::fill(p, Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, [0.0, 0.0, 0.0, 1.0]);
-            return; // a switched-off screen shows nothing, not even subtitles
-        }
         // (Not under the YouTube style's suggestions, which come up over the middle of the picture.)
         if cx.views.store.settings.subtitles && !(self.sugg_sel.is_some() && yt_style(cx)) {
             if let Some(cue) = yt_core::captions::cue_at(&ex.cues, st.position_ms) {
@@ -2322,6 +2363,23 @@ fn fit_byline(
         v = None;
     }
     (v, a, sb)
+}
+
+#[cfg(test)]
+mod dark_tests {
+    use super::{carry_dim, starts_dark};
+
+    #[test]
+    fn a_dark_screen_stays_dark_for_the_video_that_follows() {
+        carry_dim("next", (1.0, true));
+        assert!(starts_dark("next"));
+        assert!(super::dark(), "black between the two players too");
+        assert!(!starts_dark("other"), "a video opened by the viewer lights up");
+        carry_dim("next", (0.0, true));
+        assert!(!starts_dark("next"), "the screen was lit");
+        carry_dim("next", (0.5, false));
+        assert!(!starts_dark("next"), "a partial dim at once goes by its setting");
+    }
 }
 
 #[cfg(test)]

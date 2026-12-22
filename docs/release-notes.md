@@ -1,0 +1,1 @@
+- New: with the screen dimming at 100% (or dimming after a timeout), the screen stays dark when the next video starts by itself, until you press a key. Thanks @rabbitprotocol for the suggestion (#82)

@@ -705,6 +705,7 @@ fn main() {
             if let Some((video_id, playlist)) = rig.system_restart.take_if(|_| foreground && at_player) {
                 if d.top_screen().map(|s| s.name()) == Some("player") {
                     rig.keep_origin(&video_id);
+                    screens::player::carry_dim(&video_id, ui::player_dim());
                     d.request(MachineId::Nav, NavOp::Replace(YtArg::Player { video_id, playlist }));
                 } else if rig.mini.on {
                     // No player page to replace: the mini player starts it again in its window.
@@ -1122,7 +1123,12 @@ fn main() {
                 // the window gets its own hole below.
                 let video = (rig.player.active() && !rig.mini.on && matches!(top, Some("player" | "menu" | "comments" | "info" | "chapters")))
                     || d.top_screen().map(|s| s.render()) == Some(plx_ui::screen::RenderStrategy::VideoPlane);
-                if video {
+                // A switched-off screen: black, also what one player fades through into the next.
+                let dark = top == Some("player") && screens::player::dark();
+                ui::ground_black(dark);
+                if dark {
+                    plx_gfx::gfx::frame_clear(0.0, 0.0, 0.0);
+                } else if video {
                     // Alpha 0: the compositor shows the hardware video plane through the UI plane.
                     plx_gfx::gfx::frame_clear_through();
                 } else {
