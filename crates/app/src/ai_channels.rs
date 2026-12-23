@@ -34,8 +34,10 @@ fn retry_ms(failures: u32) -> u32 {
     RETRY_MS << failures.saturating_sub(1).min(5)
 }
 
-/// Videos remembered at most.
-const VIDEOS_MAX: usize = 4000;
+/// Whose the looked-up videos are ([`Owners`]).
+const OWNERS_FILE: &str = "aislist-videos.bin";
+/// Videos remembered at most (16 bytes each in the file); then the older half goes.
+const OWNERS_MAX: usize = 20_000;
 
 /// YouTube refusing look-ups (too many): none is made for this long.
 const REFUSED_PAUSE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
@@ -56,8 +58,9 @@ static LIST: RwLock<Option<Arc<AiList>>> = RwLock::new(None);
 static OWN: RwLock<Option<Arc<AiList>>> = RwLock::new(None);
 /// Reports made since [`take_reports`] was last asked.
 static REPORTS: Mutex<Vec<ReportedChannel>> = Mutex::new(Vec::new());
-/// Videos whose cards name no channel id: whether their channel is on the list.
-static VIDEOS: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
+/// Videos whose cards name no channel id: whose they are.
+static OWNERS: std::sync::LazyLock<Mutex<Owners>> =
+    std::sync::LazyLock::new(|| Mutex::new(Owners::from_bytes(&std::fs::read(yt_core::paths::data_file(OWNERS_FILE)).unwrap_or_default())));
 /// Moves when the list changed: the cards on screen are checked again.
 static REV: AtomicU32 = AtomicU32::new(0);
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -89,6 +92,10 @@ struct Lists(Option<Arc<AiList>>, Option<Arc<AiList>>);
 impl Lists {
     fn contains(&self, channel: &str) -> bool {
         self.0.iter().chain(&self.1).any(|l| l.contains(channel))
+    }
+
+    fn has(&self, key: u64) -> bool {
+        self.0.iter().chain(&self.1).any(|l| l.has(key))
     }
 }
 
@@ -141,7 +148,6 @@ fn set_list(l: AiList) {
 }
 
 fn changed() {
-    *VIDEOS.lock().unwrap() = None;
     REV.fetch_add(1, Ordering::AcqRel);
     plx_machine::present::wake_from_worker();
 }
@@ -154,7 +160,71 @@ fn known(it: &Item) -> Option<bool> {
     let Some(list) = lists() else { return Some(false) };
     match &it.channel_id {
         Some(c) => Some(list.contains(c)),
-        None => VIDEOS.lock().unwrap().as_ref().and_then(|v| v.get(&it.id).copied()),
+        None => OWNERS.lock().unwrap().get(&it.id).map(|c| list.has(c)),
+    }
+}
+
+/// The channel of each looked-up video, both as hashes. The channel, not whether it is listed: it
+/// stays right when the list changes. In the file: video and channel, eight bytes each, the
+/// oldest first.
+#[derive(Default)]
+struct Owners {
+    by_video: HashMap<u64, u64>,
+    /// The videos, the oldest first.
+    order: Vec<u64>,
+    /// How many at the end of `order` are not in the file yet.
+    fresh: usize,
+    /// The file is to be written anew (older ones went, or it was cut short).
+    rewrite: bool,
+}
+
+impl Owners {
+    /// The channel of a video that names none (private, not embeddable): for this run only.
+    const NOBODY: u64 = 0;
+
+    fn from_bytes(b: &[u8]) -> Owners {
+        let (pairs, rest) = b.as_chunks::<16>();
+        let mut o = Owners::default();
+        for p in pairs {
+            let n = u128::from_le_bytes(*p);
+            o.add(n as u64, (n >> 64) as u64);
+        }
+        (o.fresh, o.rewrite) = (0, !rest.is_empty());
+        o
+    }
+
+    fn get(&self, video_id: &str) -> Option<u64> {
+        self.by_video.get(&yt_core::ext::aislist::hash(video_id)).copied()
+    }
+
+    fn add(&mut self, video: u64, channel: u64) {
+        if self.by_video.insert(video, channel).is_some() {
+            return;
+        }
+        self.order.push(video);
+        self.fresh += 1;
+        if self.order.len() > OWNERS_MAX {
+            for old in self.order.drain(..OWNERS_MAX / 2) {
+                self.by_video.remove(&old);
+            }
+            self.rewrite = true;
+        }
+    }
+
+    fn unsaved(&self) -> bool {
+        self.fresh > 0 || self.rewrite
+    }
+
+    /// What goes into the file, and whether it takes the place of what is there.
+    fn take_unsaved(&mut self) -> (Vec<u8>, bool) {
+        let from = if self.rewrite { 0 } else { self.order.len().saturating_sub(self.fresh) };
+        let bytes = self.order[from..]
+            .iter()
+            .filter_map(|v| self.by_video.get(v).filter(|c| **c != Self::NOBODY).map(|c| (u128::from(*c) << 64 | u128::from(*v)).to_le_bytes()))
+            .flatten()
+            .collect();
+        self.fresh = 0;
+        (bytes, std::mem::take(&mut self.rewrite))
     }
 }
 
@@ -200,14 +270,29 @@ pub fn hide(it: &Item) -> bool {
     on
 }
 
-/// Worker: the videos hidden since the last time go into the file.
-fn save_hidden() {
-    use std::io::Write;
+/// Worker: the videos hidden and looked up since the last time go into their files.
+fn save() {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap();
     let fresh = HIDDEN.lock().unwrap().take_fresh();
-    let r = std::fs::OpenOptions::new().create(true).append(true).open(yt_core::paths::data_file(HIDDEN_FILE)).and_then(|mut f| f.write_all(&fresh));
-    if let Err(e) = r {
-        crate::log(&format!("aislist: hidden videos not kept: {e}"));
+    let (owners, anew) = OWNERS.lock().unwrap().take_unsaved();
+    for r in [add_to_file(HIDDEN_FILE, &fresh, false), add_to_file(OWNERS_FILE, &owners, anew)] {
+        if let Err(e) = r {
+            crate::log(&format!("aislist: videos not kept: {e}"));
+        }
     }
+}
+
+fn add_to_file(name: &str, bytes: &[u8], anew: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = yt_core::paths::data_file(name);
+    if anew {
+        return std::fs::write(path, bytes);
+    }
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(bytes)
 }
 
 /// The card's channel is known to be on the list.
@@ -222,7 +307,7 @@ pub fn needs_lookup(it: &Item) -> bool {
 /// Worker: asks YouTube whose video this is; true when that channel is on the list. A failed
 /// look-up keeps the video (and is asked again with the next page that has it).
 pub fn look_up(video_id: &str) -> bool {
-    let (Some(list), rev) = (lists(), rev()) else { return false };
+    let Some(list) = lists() else { return false };
     if paused(*REFUSED.lock().unwrap(), std::time::Instant::now()) {
         return false;
     }
@@ -231,19 +316,10 @@ pub fn look_up(video_id: &str) -> bool {
         *REFUSED.lock().unwrap() = Some(std::time::Instant::now());
         crate::log("aislist: YouTube refuses the look-ups, paused");
     }
-    let on = match answer {
-        Ok(url) => url.is_some_and(|u| list.contains(&u)),
-        Err(_) => return false,
-    };
-    let mut videos = VIDEOS.lock().unwrap();
-    if self::rev() == rev {
-        let v = videos.get_or_insert_with(HashMap::new);
-        if v.len() >= VIDEOS_MAX {
-            v.clear();
-        }
-        v.insert(video_id.to_string(), on);
-    }
-    on
+    let Ok(url) = answer else { return false };
+    let channel = url.and_then(|u| yt_core::ext::aislist::channel_key(&u)).unwrap_or(Owners::NOBODY);
+    OWNERS.lock().unwrap().add(yt_core::ext::aislist::hash(video_id), channel);
+    list.has(channel)
 }
 
 /// Worker: the address of AiSList's form for this video's channel (`own`: the channel id its card
@@ -322,9 +398,9 @@ fn due(now: u64, stamp: u64) -> bool {
 /// Every frame while the setting is on: reads the kept list at the first one, and downloads the
 /// newest once a day.
 pub fn tick(now_ms: u32) {
-    if now_ms.wrapping_sub(SAVED_AT.load(Ordering::Relaxed)) >= SAVE_EVERY_MS && !HIDDEN.lock().unwrap().fresh.is_empty() {
+    if now_ms.wrapping_sub(SAVED_AT.load(Ordering::Relaxed)) >= SAVE_EVERY_MS && (!HIDDEN.lock().unwrap().fresh.is_empty() || OWNERS.lock().unwrap().unsaved()) {
         SAVED_AT.store(now_ms, Ordering::Relaxed);
-        let _ = plx_base::task::spawn("ai hidden", save_hidden);
+        let _ = plx_base::task::spawn("ai videos", save);
     }
     if BUSY.load(Ordering::Relaxed) {
         return;
@@ -340,6 +416,8 @@ pub fn tick(now_ms: u32) {
     NEXT_AT.store(now_ms.wrapping_add(if first { FIRST_DOWNLOAD_MS } else { LOOK_EVERY_MS }), Ordering::Relaxed);
     let started = plx_base::task::spawn("aislist", move || {
         if first {
+            let known = OWNERS.lock().unwrap().order.len();
+            crate::log(&format!("aislist: the channels of {known} videos known"));
             if let Some(l) = std::fs::read(yt_core::paths::data_file(FILE)).ok().and_then(|b| AiList::unpack(&b)) {
                 crate::log(&format!("aislist: {} channels", l.channels()));
                 set_list(l);
@@ -504,6 +582,50 @@ mod tests {
         assert!(again.take_fresh().is_empty());
         again.add("c");
         assert_eq!((again.seen.len(), again.take_fresh().len()), (3, 8));
+    }
+
+    #[test]
+    fn a_videos_channel_is_known_after_a_restart() {
+        let mut o = Owners::default();
+        for (v, c) in [(1, 10), (2, Owners::NOBODY), (3, 30), (1, 10)] {
+            o.add(v, c);
+        }
+        let (mut file, anew) = o.take_unsaved();
+        assert_eq!((file.len(), anew, o.unsaved()), (32, false, false), "one without a channel is asked again next time");
+        o.add(4, 40);
+        file.extend(o.take_unsaved().0);
+        let again = Owners::from_bytes(&file);
+        assert_eq!((again.order.as_slice(), again.by_video[&3], again.by_video[&4], again.unsaved()), (&[1, 3, 4][..], 30, 40, false));
+        // A file cut short (the TV lost power) is written anew.
+        let mut cut = Owners::from_bytes(&file[..40]);
+        assert_eq!(cut.order, [1, 3]);
+        assert_eq!(cut.take_unsaved(), (file[..32].to_vec(), true));
+    }
+
+    #[test]
+    fn a_full_memory_of_channels_forgets_the_older_half() {
+        let mut o = Owners::default();
+        let max = OWNERS_MAX as u64;
+        (1..=max).for_each(|v| o.add(v, v + 1));
+        assert!(!o.take_unsaved().1 && o.by_video.len() == OWNERS_MAX);
+        o.add(max + 1, 5);
+        assert!(!o.by_video.contains_key(&1) && o.by_video.contains_key(&max) && o.by_video.contains_key(&(max + 1)));
+        assert_eq!((o.by_video.len(), o.order.len()), (OWNERS_MAX / 2 + 1, OWNERS_MAX / 2 + 1));
+        let (file, anew) = o.take_unsaved();
+        assert!(anew);
+        assert_eq!(Owners::from_bytes(&file).order, o.order);
+    }
+
+    #[test]
+    fn a_looked_up_video_is_judged_by_the_list_of_the_moment() {
+        test_list();
+        let handle = "https://www.youtube.com/@Aislist-Later";
+        OWNERS.lock().unwrap().add(yt_core::ext::aislist::hash("later-video"), yt_core::ext::aislist::channel_key(handle).unwrap());
+        let it = video("later-video", None);
+        assert!(!needs_lookup(&it) && !listed(&it));
+        let own = |url: &str| AiList::parse(&[url.rsplit('/').next().unwrap()]);
+        let l = Lists(list(), Some(Arc::new(own(handle))));
+        assert!(l.has(OWNERS.lock().unwrap().get("later-video").unwrap()), "reported since: no new look-up");
     }
 
     #[test]

@@ -67,6 +67,11 @@ fn key(entry: &str) -> Option<u64> {
     Some(hash(&format!("@{}", percent_decoded(handle).to_lowercase())))
 }
 
+/// What the list keeps a channel as (named like in [`AiList::contains`]).
+pub fn channel_key(channel: &str) -> Option<u64> {
+    key(channel.trim().trim_end_matches('/').rsplit('/').next().unwrap_or_default())
+}
+
 /// AiSList's form for a new channel on GitHub, with `channel` (an @handle's or a channel id's
 /// address) and the video that shows it filled in. Their robot reads the @handle and the video's
 /// address out of it (`submit-channel.yml`); why, and how sure, is the reporter's to say. The
@@ -99,8 +104,12 @@ impl AiList {
     /// `channel`: a channel id ("UC..."), an @handle, or a channel's address
     /// ("https://www.youtube.com/@handle", ".../channel/UC...").
     pub fn contains(&self, channel: &str) -> bool {
-        let last = channel.trim().trim_end_matches('/').rsplit('/').next().unwrap_or_default();
-        key(last).is_some_and(|k| self.keys.binary_search(&k).is_ok())
+        channel_key(channel).is_some_and(|k| self.has(k))
+    }
+
+    /// The same by [`channel_key`].
+    pub fn has(&self, key: u64) -> bool {
+        self.keys.binary_search(&key).is_ok()
     }
 
     pub fn pack(&self) -> Vec<u8> {
