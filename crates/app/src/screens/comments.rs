@@ -15,10 +15,8 @@ use std::borrow::Cow;
 const G: GroupId = GroupId(1);
 const BASE: u32 = 0x7000_0000;
 const TEXT: i32 = 26;
-/// The panel on the right; the video shrinks into the space on the left.
+/// The panel on the right; the video shrinks into the space on the left ([`ui::beside_panel`]).
 const PANEL: Rect = Rect::new(1236.0, 0.0, 684.0, 1080.0);
-/// The video beside the panel: 16:9 in the left 1216 px, centred vertically.
-const VIDEO: [i32; 4] = [10, 198, 1216, 684];
 /// Gap between two comments.
 const GAP: f32 = 8.0;
 /// Line pitch of the comment text.
@@ -170,7 +168,7 @@ impl CommentsScreen {
         }
         ui::COMMENTS_OPEN.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         if !ui::comments_open() {
-            fx.push(Fx::App(YtFx::VideoRect(None)));
+            fx.push(Fx::App(YtFx::VideoBeside(false)));
         }
     }
     fn max_scroll(&self) -> f32 {
@@ -222,14 +220,14 @@ impl Machine<YtHost> for CommentsScreen {
                 // Over the player only: the video shrinks beside the panel.
                 if over_player(cx) {
                     self.released = false;
-                    fx.push(Fx::App(YtFx::VideoRect(Some(VIDEO))));
+                    fx.push(Fx::App(YtFx::VideoBeside(true)));
                     ui::COMMENTS_OPEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 self.opened_ms = cx.views.now_ms;
             }
             ScreenEvent::Uncover => {
                 if !self.released {
-                    fx.push(Fx::App(YtFx::VideoRect(Some(VIDEO))));
+                    fx.push(Fx::App(YtFx::VideoBeside(true)));
                 }
                 fx.invalidate(plx_machine::present::Provenance::Nav);
             }

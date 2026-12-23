@@ -25,7 +25,6 @@ const BASE: u32 = 0x7100_0000;
 const TEXT: i32 = 26;
 /// The same place as the comments panel, so the video shrinks the same way.
 const PANEL: Rect = Rect::new(1236.0, 0.0, 684.0, 1080.0);
-const VIDEO: [i32; 4] = [10, 198, 1216, 684];
 /// Gap between two messages.
 const GAP: f32 = 6.0;
 /// Line pitch of the message text, and the height of the author line above it.
@@ -158,7 +157,7 @@ impl LiveChatScreen {
         }
         ui::COMMENTS_OPEN.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         if !ui::comments_open() {
-            fx.push(Fx::App(YtFx::VideoRect(None)));
+            fx.push(Fx::App(YtFx::VideoBeside(false)));
         }
     }
 
@@ -190,7 +189,7 @@ impl Machine<YtHost> for LiveChatScreen {
                 // Not beside the mini player: its window stays where it is.
                 if !st.video_id.is_empty() && !matches!(st.phase, crate::player::Phase::Idle | crate::player::Phase::Failed(_)) && st.mini.is_none() {
                     self.released = false;
-                    fx.push(Fx::App(YtFx::VideoRect(Some(VIDEO))));
+                    fx.push(Fx::App(YtFx::VideoBeside(true)));
                     ui::COMMENTS_OPEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 self.opened_ms = cx.views.now_ms;
@@ -235,7 +234,7 @@ impl Machine<YtHost> for LiveChatScreen {
             }
             ScreenEvent::Uncover => {
                 if !self.released {
-                    fx.push(Fx::App(YtFx::VideoRect(Some(VIDEO))));
+                    fx.push(Fx::App(YtFx::VideoBeside(true)));
                 }
                 fx.invalidate(plx_machine::present::Provenance::Nav);
             }

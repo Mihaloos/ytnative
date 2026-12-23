@@ -1625,7 +1625,8 @@ impl Screen<YtHost> for PlayerScreen {
                 let ink = ui::subtitle_colour_named(&s.subtitle_color).unwrap_or(ui::WHITE);
                 if ui::comments_open() {
                     // On the shrunk video beside the comments.
-                    draw_caption_at(p, f.measure, &cue.text, (s.subtitle_size as f32 * 0.7) as i32, 1080.0 - 882.0 + s.subtitle_bottom_offset as f32 * 0.6, ink, (618.0, 1100.0));
+                    let [_, y, _, h] = ui::beside_panel(st.width, st.height);
+                    draw_caption_at(p, f.measure, &cue.text, (s.subtitle_size as f32 * 0.7) as i32, 1080.0 - (y + h) + s.subtitle_bottom_offset as f32 * 0.6, ink, (618.0, 1100.0));
                 } else {
                     draw_caption_at(p, f.measure, &cue.text, s.subtitle_size as i32, bottom, ink, (960.0, 1700.0));
                 }

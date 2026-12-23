@@ -421,6 +421,20 @@ pub fn comments_open() -> bool {
     COMMENTS_OPEN.load(std::sync::atomic::Ordering::Relaxed) > 0
 }
 
+/// Where a `vw` x `vh` video goes beside a comments or chat panel, `[x, y, w, h]`: the left
+/// 1216 px, centred vertically. A picture narrower than 16:9 (4:3, square, vertical) gets a
+/// window of its own shape, as large as fits: in a 16:9 one it would be small between two black
+/// bars. Everything else, and a size not known yet, has the 16:9 window.
+pub fn beside_panel(vw: u32, vh: u32) -> [f32; 4] {
+    const W: f32 = 1216.0;
+    let shape = if vw == 0 || vh == 0 { 16.0 / 9.0 } else { vw as f32 / vh as f32 };
+    // (854x480 and the like are 16:9 too.)
+    let shape = if shape > 1.75 { 16.0 / 9.0 } else { shape };
+    let w = W.min(1080.0 * shape).round();
+    let h = (w / shape).round().min(1080.0);
+    [10.0 + ((W - w) / 2.0).round(), ((1080.0 - h) / 2.0).round(), w, h]
+}
+
 /// The player's screen dimming, for a panel presented over it (the live chat) to dim with the
 /// picture: how much black it draws (percent; 0: none), and bit 8 set when a key lifts it.
 static PLAYER_DIM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1547,6 +1561,21 @@ pub mod icon {
             return;
         }
         plx_ui::icons::draw_svg(p, plx_ui::icons::Svg::new(svg(k, filled)), r, tint);
+    }
+}
+
+#[cfg(test)]
+mod beside_tests {
+    #[test]
+    fn a_video_beside_a_panel_has_a_window_of_its_own_shape() {
+        use super::beside_panel;
+        let wide = [10.0, 198.0, 1216.0, 684.0];
+        for (w, h) in [(1920, 1080), (854, 480), (0, 0), (1920, 800)] {
+            assert_eq!(beside_panel(w, h), wide, "{w}x{h}");
+        }
+        assert_eq!(beside_panel(1440, 1080), [10.0, 84.0, 1216.0, 912.0], "4:3 is as wide as 16:9");
+        assert_eq!(beside_panel(1080, 1080), [78.0, 0.0, 1080.0, 1080.0], "a square one is as tall as the screen");
+        assert_eq!(beside_panel(1080, 1920), [314.0, 0.0, 608.0, 1080.0], "so is a vertical one");
     }
 }
 

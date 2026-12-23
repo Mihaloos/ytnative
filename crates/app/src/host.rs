@@ -331,8 +331,8 @@ pub enum YtFx {
     /// The playing video again from here at this quality (its height; 0: the setting's maximum).
     SetQuality(u32),
     SetZoom(crate::player::Zoom),
-    /// Shrink the video into `[x, y, w, h]` (comments beside it), or `None` for full screen.
-    VideoRect(Option<[i32; 4]>),
+    /// Shrink the video into the space beside a comments or chat panel, or back to full screen.
+    VideoBeside(bool),
     Suggest(String),
     EditSettings(Box<dyn FnOnce(&mut Settings) + Send>),
     /// The video now selected in Subscriptions, remembered for its next load (#38).
@@ -1646,6 +1646,11 @@ impl AppRig {
             self.video_now = crate::preview::plane_rect(self.mini.now, plx_base::surface::viewport()).map(|v| v as f32);
             self.video_target = self.video_now;
         }
+        // Beside a panel the window has the picture's shape: known only once the video has begun,
+        // and another one's when the next video starts with the panel open.
+        if !self.mini.on && self.video_target != crate::mini::FULL {
+            self.video_target = self.beside_panel();
+        }
         if self.video_now != self.video_target {
             let a = 1.0 - (-dt / 45.0).exp();
             for i in 0..4 {
@@ -2681,6 +2686,12 @@ impl AppRig {
                 false
             }
         }
+    }
+
+    /// The window of the video now in the player beside a comments or chat panel.
+    fn beside_panel(&self) -> [f32; 4] {
+        let s = self.player.status.lock().unwrap();
+        crate::ui::beside_panel(s.width, s.height)
     }
 
     /// The picture is put where `video_now` says, if it is not there yet.
@@ -4014,8 +4025,8 @@ impl Rig<YtHost> for AppRig {
                 }
             }
             // The mini player's window is placed by the host alone.
-            YtFx::VideoRect(_) if self.mini.on => {}
-            YtFx::VideoRect(r) => self.video_target = r.map_or([0.0, 0.0, 1920.0, 1080.0], |r| r.map(|v| v as f32)),
+            YtFx::VideoBeside(_) if self.mini.on => {}
+            YtFx::VideoBeside(on) => self.video_target = if on { self.beside_panel() } else { crate::mini::FULL },
             YtFx::Suggest(prefix) => {
                 use std::sync::atomic::Ordering::SeqCst;
                 let n = self.suggest_seq.fetch_add(1, SeqCst) + 1;
