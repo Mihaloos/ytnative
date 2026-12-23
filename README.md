@@ -153,7 +153,8 @@ Everything SmartTube users expect, rebuilt for webOS:
 - **AI channels hidden** (on by default): channels on the community's
   [AiSList](https://github.com/Override92/AiSList) stay out of Home, the topics, search results,
   suggestions and autoplay; your subscriptions, playlists and history show everything. "Report as
-  AI channel" in a video's menu shows a QR code that opens AiSList's form filled in.
+  AI channel" in a video's menu shows a QR code that opens AiSList's form filled in, and hides the
+  channel on this TV at once. The settings show how many videos were hidden so far.
 - Accent and background colours (true black for OLED among them).
 
 **Extras**

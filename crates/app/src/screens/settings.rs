@@ -284,8 +284,8 @@ fn items(page: SettingsPage, s: &Settings) -> Vec<Item> {
 fn all_items(page: SettingsPage, s: &Settings) -> Vec<Item> {
     use Item::*;
     match page {
-        SettingsPage::Blocked if s.blocked_channels.is_empty() => vec![Info("No blocked channels", |_| String::new())],
-        SettingsPage::Blocked => (0..s.blocked_channels.len()).map(Blocked).collect(),
+        SettingsPage::Blocked if s.blocked_channels.is_empty() && s.ai_reported.is_empty() => vec![Info("No blocked channels", |_| String::new())],
+        SettingsPage::Blocked => (0..s.blocked_channels.len() + s.ai_reported.len()).map(Blocked).collect(),
         SettingsPage::CardMenu => {
             let mut v: Vec<Item> = (0..s.card_menu.len()).map(CardItem).collect();
             v.push(Action("Reset the card menu", |fx| {
@@ -458,6 +458,7 @@ fn all_items(page: SettingsPage, s: &Settings) -> Vec<Item> {
         ],
         SettingsPage::Content => vec![
             Opt("Hide AI channels (AiSList)", |s| on_off(s.hide_ai_channels), |s, _| s.hide_ai_channels = !s.hide_ai_channels),
+            Info("AI videos hidden so far", |_| ui::full_count(crate::ai_channels::hidden_count())),
             Opt("Hide Shorts everywhere", |s| on_off(s.hide_shorts_everywhere), |s, _| s.hide_shorts_everywhere = !s.hide_shorts_everywhere),
             Opt("Hide Shorts on Home", |s| on_off(s.hide_shorts_home), |s, _| s.hide_shorts_home = !s.hide_shorts_home),
             Opt("Hide Shorts in Subscriptions", |s| on_off(s.hide_shorts_subscriptions), |s, _| s.hide_shorts_subscriptions = !s.hide_shorts_subscriptions),
@@ -881,6 +882,10 @@ impl SettingsScreen {
                 if let Some(name) = cx.views.store.settings.blocked_channels.get(*b).cloned() {
                     fx.push(Fx::App(YtFx::Toast(crate::i18n::tr("{} unblocked").replace("{}", &name))));
                     fx.push(Fx::App(YtFx::EditSettings(Box::new(move |s| s.blocked_channels.retain(|c| *c != name)))));
+                    fx.invalidate(plx_machine::present::Provenance::Input);
+                } else if let Some(c) = reported_at(&cx.views.store.settings, *b).cloned() {
+                    fx.push(Fx::App(YtFx::Toast(crate::i18n::tr("{} unblocked").replace("{}", &c.name))));
+                    fx.push(Fx::App(YtFx::EditSettings(Box::new(move |s| s.ai_reported.retain(|x| *x != c)))));
                     fx.invalidate(plx_machine::present::Provenance::Input);
                 }
             }
@@ -1422,7 +1427,7 @@ impl SettingsScreen {
             let room = (right - lx - if used > 0.0 { used + 28.0 } else { 0.0 }).max(40.0);
             let label = match item {
                 // A channel's name: shown as it is.
-                Item::Blocked(b) => s.blocked_channels.get(*b).cloned().unwrap_or_default(),
+                Item::Blocked(b) => s.blocked_channels.get(*b).cloned().or_else(|| reported_at(s, *b).map(|c| format!("{} (AiSList)", c.name))).unwrap_or_default(),
                 Item::CardItem(c) => s.card_menu.get(*c).map(|k| card_name(k)).unwrap_or_default(),
                 Item::Opt(l, ..) | Item::Page(l, _) | Item::Action(l, _) | Item::Info(l, _) | Item::Text(l, ..) => crate::i18n::tr(l).to_string(),
                 Item::Hit(_, _, l) => hit_name(l),
@@ -1459,6 +1464,11 @@ impl SettingsScreen {
 const ACCENT: &str = "Accent colour";
 const BACKGROUND: &str = "Background colour";
 const SUBTITLE_COLOUR: &str = "Colour";
+
+/// Row `i` of "Blocked channels" past the blocked ones: a channel reported to AiSList.
+fn reported_at(s: &Settings, i: usize) -> Option<&crate::settings::ReportedChannel> {
+    s.ai_reported.get(i.checked_sub(s.blocked_channels.len())?)
+}
 
 fn sample_of(label: &str) -> fn(&str) -> Option<[f32; 4]> {
     match label {

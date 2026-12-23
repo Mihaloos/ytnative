@@ -12,9 +12,15 @@ use std::sync::{Arc, Mutex, RwLock};
 use yt_core::ext::aislist::AiList;
 use yt_core::model::{Item, ItemKind};
 
+use crate::settings::ReportedChannel;
+
 const FILE: &str = "aislist.bin";
 /// When the list was last downloaded (seconds since 1970).
 const STAMP: &str = "aislist-checked";
+/// The videos hidden so far ([`Hidden`]).
+const HIDDEN_FILE: &str = "aislist-hidden.bin";
+/// They are written this long after the last write at the soonest.
+const SAVE_EVERY_MS: u32 = 5_000;
 const EVERY_SECS: u64 = 24 * 3600;
 /// The stamp is looked at this often while the app runs.
 const LOOK_EVERY_MS: u32 = 60 * 60_000;
@@ -46,6 +52,10 @@ fn too_many(error: &str) -> bool {
 }
 
 static LIST: RwLock<Option<Arc<AiList>>> = RwLock::new(None);
+/// The channels reported from here and not on the list yet (none while the setting is off).
+static OWN: RwLock<Option<Arc<AiList>>> = RwLock::new(None);
+/// Reports made since [`take_reports`] was last asked.
+static REPORTS: Mutex<Vec<ReportedChannel>> = Mutex::new(Vec::new());
 /// Videos whose cards name no channel id: whether their channel is on the list.
 static VIDEOS: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
 /// Moves when the list changed: the cards on screen are checked again.
@@ -55,6 +65,8 @@ static LOADED: AtomicBool = AtomicBool::new(false);
 static FAILED: AtomicBool = AtomicBool::new(false);
 /// Downloads failed in a row.
 static FAILURES: AtomicU32 = AtomicU32::new(0);
+/// Frame clock (ms) of the last write of the hidden videos.
+static SAVED_AT: AtomicU32 = AtomicU32::new(0);
 /// Frame clock (ms) of the next look at the stamp.
 static NEXT_AT: AtomicU32 = AtomicU32::new(0);
 
@@ -71,8 +83,64 @@ pub fn channels() -> Option<usize> {
     list().map(|l| l.channels())
 }
 
+/// The list, and this TV's own reports.
+struct Lists(Option<Arc<AiList>>, Option<Arc<AiList>>);
+
+impl Lists {
+    fn contains(&self, channel: &str) -> bool {
+        self.0.iter().chain(&self.1).any(|l| l.contains(channel))
+    }
+}
+
+/// None: nothing to hide by.
+fn lists() -> Option<Lists> {
+    let l = Lists(list(), OWN.read().unwrap().clone());
+    (l.0.is_some() || l.1.is_some()).then_some(l)
+}
+
+fn keys(c: &ReportedChannel) -> impl Iterator<Item = &str> {
+    [c.id.as_str(), c.url.rsplit('/').next().unwrap_or_default()].into_iter().filter(|k| !k.is_empty())
+}
+
+/// The channels reported from here, as the settings have them.
+pub fn set_reported(channels: &[ReportedChannel]) {
+    let text: String = channels.iter().flat_map(keys).flat_map(|k| [k, "\n"]).collect();
+    *OWN.write().unwrap() = (!text.is_empty()).then(|| Arc::new(AiList::parse(&[&text])));
+    changed();
+}
+
+/// Channels reported on the report screen, to be put into the settings.
+pub fn take_reports() -> Vec<ReportedChannel> {
+    std::mem::take(&mut *REPORTS.lock().unwrap())
+}
+
+/// The downloaded list has the channel (a report of it is done).
+pub fn official(c: &ReportedChannel) -> bool {
+    list().is_some_and(|l| keys(c).any(|k| l.contains(k)))
+}
+
+/// The card's channel was reported from here.
+pub fn reported(it: &Item) -> bool {
+    let Some(own) = OWN.read().unwrap().clone() else { return false };
+    it.channel_id.as_deref().is_some_and(|c| own.contains(c))
+}
+
+/// YouTube's autoplay pick is a video of a channel reported since the page loaded.
+pub fn pick_reported(w: &yt_core::watch::WatchInfo) -> bool {
+    let Some(pick) = w.autoplay_next.as_ref().filter(|p| !in_playlist(p)) else { return false };
+    reported(pick) || w.suggestions.iter().flat_map(|s| s.items.iter()).any(|it| it.id == pick.id && reported(it))
+}
+
+fn in_playlist(it: &Item) -> bool {
+    matches!(&it.endpoint, Some(yt_core::model::Endpoint::Watch { playlist_id: Some(p), .. }) if !p.is_empty())
+}
+
 fn set_list(l: AiList) {
     *LIST.write().unwrap() = Some(Arc::new(l));
+    changed();
+}
+
+fn changed() {
     *VIDEOS.lock().unwrap() = None;
     REV.fetch_add(1, Ordering::AcqRel);
     plx_machine::present::wake_from_worker();
@@ -83,10 +151,62 @@ fn known(it: &Item) -> Option<bool> {
     if !matches!(it.kind, ItemKind::Video | ItemKind::Short | ItemKind::Live | ItemKind::Upcoming) {
         return Some(false);
     }
-    let Some(list) = list() else { return Some(false) };
+    let Some(list) = lists() else { return Some(false) };
     match &it.channel_id {
         Some(c) => Some(list.contains(c)),
         None => VIDEOS.lock().unwrap().as_ref().and_then(|v| v.get(&it.id).copied()),
+    }
+}
+
+/// The videos hidden so far, each counted once however often YouTube offers it: hashes of their
+/// ids, eight bytes each in the file.
+struct Hidden {
+    seen: std::collections::HashSet<u64>,
+    /// Not in the file yet.
+    fresh: Vec<u64>,
+}
+
+impl Hidden {
+    fn from_bytes(b: &[u8]) -> Hidden {
+        Hidden { seen: b.as_chunks::<8>().0.iter().map(|k| u64::from_le_bytes(*k)).collect(), fresh: Vec::new() }
+    }
+
+    fn add(&mut self, video_id: &str) {
+        let k = yt_core::ext::aislist::hash(video_id);
+        if self.seen.insert(k) {
+            self.fresh.push(k);
+        }
+    }
+
+    fn take_fresh(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.fresh).into_iter().flat_map(u64::to_le_bytes).collect()
+    }
+}
+
+static HIDDEN: std::sync::LazyLock<Mutex<Hidden>> =
+    std::sync::LazyLock::new(|| Mutex::new(Hidden::from_bytes(&std::fs::read(yt_core::paths::data_file(HIDDEN_FILE)).unwrap_or_default())));
+
+/// How many videos were hidden since the app counts them.
+pub fn hidden_count() -> u64 {
+    HIDDEN.lock().unwrap().seen.len() as u64
+}
+
+/// [`listed`], for a video that is left out for it: it counts.
+pub fn hide(it: &Item) -> bool {
+    let on = listed(it);
+    if on {
+        HIDDEN.lock().unwrap().add(&it.id);
+    }
+    on
+}
+
+/// Worker: the videos hidden since the last time go into the file.
+fn save_hidden() {
+    use std::io::Write;
+    let fresh = HIDDEN.lock().unwrap().take_fresh();
+    let r = std::fs::OpenOptions::new().create(true).append(true).open(yt_core::paths::data_file(HIDDEN_FILE)).and_then(|mut f| f.write_all(&fresh));
+    if let Err(e) = r {
+        crate::log(&format!("aislist: hidden videos not kept: {e}"));
     }
 }
 
@@ -102,7 +222,7 @@ pub fn needs_lookup(it: &Item) -> bool {
 /// Worker: asks YouTube whose video this is; true when that channel is on the list. A failed
 /// look-up keeps the video (and is asked again with the next page that has it).
 pub fn look_up(video_id: &str) -> bool {
-    let (Some(list), rev) = (list(), rev()) else { return false };
+    let (Some(list), rev) = (lists(), rev()) else { return false };
     if paused(*REFUSED.lock().unwrap(), std::time::Instant::now()) {
         return false;
     }
@@ -127,20 +247,28 @@ pub fn look_up(video_id: &str) -> bool {
 }
 
 /// Worker: the address of AiSList's form for this video's channel (`own`: the channel id its card
-/// named), or what to tell instead.
-pub fn report_link(video_id: &str, own: Option<&str>) -> Result<String, &'static str> {
+/// named), or what to tell instead. The channel is hidden here from then on ([`take_reports`]): the TV
+/// cannot know when the form is sent.
+pub fn report(video_id: &str, own: Option<&str>) -> Result<(String, ReportedChannel), &'static str> {
     // The @handle where there is one: AiSList takes a channel by it.
-    let url = crate::player::ext().channel_url(video_id).ok().flatten();
+    let ext = crate::player::ext();
+    let (name, url) = ext.channel(video_id).ok().flatten().map_or((String::new(), None), |(n, u)| (n, Some(u)));
     let Some(channel) = url.as_deref().or(own.filter(|c| !c.is_empty())) else { return Err("The video's channel could not be found.") };
     if list().is_some_and(|l| l.contains(channel) || own.is_some_and(|c| l.contains(c))) {
         return Err("This channel is already on AiSList.");
     }
-    Ok(yt_core::ext::aislist::report_url(channel, video_id))
+    let form = yt_core::ext::aislist::report_url(channel, video_id);
+    // Both names of the channel: search results and Shorts carry its id, Home's look-ups its handle.
+    let id = own.filter(|c| !c.is_empty()).map(str::to_string).or_else(|| ext.channel_id(channel).ok().flatten()).unwrap_or_default();
+    let name = if name.is_empty() { channel.rsplit('/').next().unwrap_or_default().to_string() } else { name };
+    let c = ReportedChannel { name, url: url.unwrap_or_default(), id };
+    REPORTS.lock().unwrap().push(c.clone());
+    Ok((form, c))
 }
 
 /// Worker: takes the listed channels' videos out of `items`, looking up those without a channel.
 pub fn retain_unlisted(items: &mut Vec<Item>) {
-    items.retain(|it| !(listed(it) || needs_lookup(it) && look_up(&it.id)));
+    items.retain(|it| !(hide(it) || needs_lookup(it) && look_up(&it.id) && hide(it)));
 }
 
 /// Worker: the player's suggestions and autoplay pick without the listed channels. The playing
@@ -148,7 +276,7 @@ pub fn retain_unlisted(items: &mut Vec<Item>) {
 /// looked up ([`replace_pick`]).
 pub fn clean_watch(w: &mut yt_core::watch::WatchInfo) -> bool {
     let own = w.channel_id.clone();
-    let hidden = |it: &Item| it.channel_id.as_deref() != Some(own.as_str()) && listed(it);
+    let hidden = |it: &Item| (it.channel_id.as_deref() != Some(own.as_str()) || reported(it)) && hide(it);
     let Some(pick) = w.autoplay_next.clone() else {
         w.suggestions.iter_mut().for_each(|s| s.items.retain(|it| !hidden(it)));
         return false;
@@ -157,7 +285,7 @@ pub fn clean_watch(w: &mut yt_core::watch::WatchInfo) -> bool {
     let twin = w.suggestions.iter().flat_map(|s| s.items.iter()).find(|it| it.id == pick.id && it.channel_id.is_some()).cloned();
     w.suggestions.iter_mut().for_each(|s| s.items.retain(|it| !hidden(it)));
     // The next video of a playlist or a mix is not a recommendation.
-    if matches!(&pick.endpoint, Some(yt_core::model::Endpoint::Watch { playlist_id: Some(p), .. }) if !p.is_empty()) {
+    if in_playlist(&pick) {
         return false;
     }
     match twin {
@@ -175,6 +303,7 @@ pub fn replace_pick(w: &mut yt_core::watch::WatchInfo) {
         it.kind == ItemKind::Video
             && it.id != old
             && it.id != w.video_id
+            && !reported(it)
             && matches!(&it.endpoint, Some(yt_core::model::Endpoint::Watch { playlist_id, .. }) if playlist_id.as_deref().unwrap_or_default().is_empty())
     };
     let next = w.suggestions.iter().flat_map(|s| s.items.iter()).find(plain).cloned();
@@ -193,6 +322,10 @@ fn due(now: u64, stamp: u64) -> bool {
 /// Every frame while the setting is on: reads the kept list at the first one, and downloads the
 /// newest once a day.
 pub fn tick(now_ms: u32) {
+    if now_ms.wrapping_sub(SAVED_AT.load(Ordering::Relaxed)) >= SAVE_EVERY_MS && !HIDDEN.lock().unwrap().fresh.is_empty() {
+        SAVED_AT.store(now_ms, Ordering::Relaxed);
+        let _ = plx_base::task::spawn("ai hidden", save_hidden);
+    }
     if BUSY.load(Ordering::Relaxed) {
         return;
     }
@@ -328,6 +461,49 @@ mod tests {
         assert!(!clean_watch(&mut w));
         assert_eq!(left(&w), ["next", "b"]);
         assert_eq!(w.autoplay_next.unwrap().id, "next");
+    }
+
+    #[test]
+    fn a_reported_channel_is_hidden_at_once_by_its_id_and_its_handle() {
+        test_list();
+        let id = "UCaislist-test-reported0";
+        let c = ReportedChannel { name: "R".into(), url: "https://www.youtube.com/@Aislist-Reported".into(), id: id.into() };
+        let ok = Some("UCaislist-test-human-000");
+        let page = || watch(video("next", None), vec![video("next", Some(id)), video("good", ok)]);
+        assert!(!reported(&video("x", Some(id))) && !pick_reported(&page()));
+        set_reported(std::slice::from_ref(&c));
+        assert!(listed(&video("x", Some(id))) && reported(&video("x", Some(id))));
+        assert!(lists().unwrap().contains("https://www.youtube.com/@aislist-reported"), "Home's look-ups give the handle");
+        assert!(listed(&video("x", Some(TEST_LISTED))) && !reported(&video("x", Some(TEST_LISTED))));
+        // Reported while one of its videos plays: neither the next one nor a suggestion is its.
+        assert!(pick_reported(&page()));
+        let mut w = page();
+        replace_pick(&mut w);
+        assert_eq!(w.autoplay_next.as_ref().unwrap().id, "good");
+        let mut w = page();
+        w.channel_id = id.into();
+        clean_watch(&mut w);
+        assert_eq!((left(&w), w.autoplay_next.as_ref().unwrap().id.as_str()), (vec!["good"], "good"));
+        // The list has it by now: the report is done.
+        assert!(!official(&c));
+        assert!(official(&ReportedChannel { id: TEST_LISTED.into(), ..c }));
+        set_reported(&[]);
+        assert!(!listed(&video("x", Some(id))));
+    }
+
+    #[test]
+    fn a_hidden_video_counts_once_across_runs() {
+        let mut h = Hidden::from_bytes(&[]);
+        for id in ["a", "b", "a"] {
+            h.add(id);
+        }
+        let file = h.take_fresh();
+        assert_eq!((h.seen.len(), file.len()), (2, 16));
+        let mut again = Hidden::from_bytes(&file);
+        again.add("b");
+        assert!(again.take_fresh().is_empty());
+        again.add("c");
+        assert_eq!((again.seen.len(), again.take_fresh().len()), (3, 8));
     }
 
     #[test]

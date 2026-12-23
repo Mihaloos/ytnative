@@ -1113,7 +1113,7 @@ impl<'a> Filter<'a> {
     /// The card is a listed AI channel's. (Apart from [`Filter::keep`]: Home's "Continue watching"
     /// keeps what the viewer started.)
     fn is_ai(&self, it: &Item) -> bool {
-        self.hide_ai && crate::ai_channels::listed(it)
+        self.hide_ai && crate::ai_channels::hide(it)
     }
 
     fn keep(&self, it: &Item) -> bool {

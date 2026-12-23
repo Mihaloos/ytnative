@@ -412,7 +412,7 @@ fn suggestions(cx: &Cx<'_, YtHost>) -> Vec<yt_core::model::Item> {
     let Some(w) = cx.views.player.extras.watch.as_ref() else { return Vec::new() };
     let mut out: Vec<yt_core::model::Item> = Vec::new();
     for it in w.suggestions.iter().flat_map(|s| s.items.iter()) {
-        if matches!(it.endpoint, Some(yt_core::model::Endpoint::Watch { .. })) && !out.iter().any(|o| o.id == it.id) && it.id != w.video_id {
+        if matches!(it.endpoint, Some(yt_core::model::Endpoint::Watch { .. })) && !out.iter().any(|o| o.id == it.id) && it.id != w.video_id && !crate::ai_channels::reported(it) {
             out.push(it.clone());
         }
     }
@@ -3084,6 +3084,11 @@ fn next_video(player: &crate::host::PlayerView, current: &str) -> Option<(String
 
 /// The watch page's autoplay pick as (video, playlist).
 fn autoplay_pick(w: &yt_core::watch::WatchInfo) -> Option<(String, Option<String>)> {
+    if crate::ai_channels::pick_reported(w) {
+        let mut w = w.clone();
+        crate::ai_channels::replace_pick(&mut w);
+        return autoplay_pick(&w);
+    }
     let n = w.autoplay_next.as_ref()?;
     Some(match &n.endpoint {
         Some(yt_core::model::Endpoint::Watch { video_id, playlist_id, .. }) if !video_id.is_empty() => (video_id.clone(), playlist_id.clone()),

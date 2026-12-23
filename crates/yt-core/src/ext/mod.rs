@@ -83,6 +83,29 @@ impl Ext {
     /// The address of a video's channel ("https://www.youtube.com/@handle"), for the cards that
     /// carry no channel id (Home's).
     pub fn channel_url(&self, video_id: &str) -> Result<Option<String>> {
-        Ok(self.oembed(video_id)?.map(|o| o.author_url).filter(|u| !u.is_empty()))
+        Ok(self.channel(video_id)?.map(|(_, url)| url))
+    }
+
+    /// The name and address of a video's channel.
+    pub fn channel(&self, video_id: &str) -> Result<Option<(String, String)>> {
+        Ok(self.oembed(video_id)?.map(|o| (o.author_name, o.author_url)).filter(|(_, u)| !u.is_empty()))
+    }
+
+    /// The id ("UC...") of the channel at `url` (".../@handle").
+    pub fn channel_id(&self, url: &str) -> Result<Option<String>> {
+        let body = serde_json::json!({ "url": url, "context": { "client": { "clientName": "WEB", "clientVersion": "2.20251201.01.00" } } });
+        let v: serde_json::Value =
+            self.http.post("https://www.youtube.com/youtubei/v1/navigation/resolve_url?prettyPrint=false").json(&body).timeout(TIMEOUT).send()?.error_for_status()?.json()?;
+        Ok(v["endpoint"]["browseEndpoint"]["browseId"].as_str().filter(|id| id.starts_with("UC")).map(str::to_string))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[ignore = "asks YouTube"]
+    fn live_channel_id() {
+        let ext = super::Ext::new(crate::net::builder().build().unwrap());
+        assert_eq!(ext.channel_id("https://www.youtube.com/@YouTube").unwrap().as_deref(), Some("UCBR8-60-B28hp2BmDPdntcQ"));
     }
 }

@@ -653,6 +653,8 @@ pub struct AppRig {
     ai_pages: std::collections::HashMap<FeedKey, Addr>,
     /// `ai_channels::rev` those pages were checked against (None: the setting is off).
     ai_rev: Option<u32>,
+    /// The reported channels `ai_channels` was given last.
+    ai_reported: Vec<crate::settings::ReportedChannel>,
     suggest_seq: Arc<std::sync::atomic::AtomicU64>,
     /// Engine B refused a speed change this run: videos wanting a speed other than 1x go to the
     /// system player.
@@ -864,6 +866,7 @@ impl AppRig {
             suggest_for: String::new(),
             ai_pages: Default::default(),
             ai_rev: None,
+            ai_reported: Vec::new(),
             suggest_seq: Default::default(),
             pending_private: None,
             private_video: None,
@@ -1916,11 +1919,29 @@ impl AppRig {
         self.store.sb_offered = self.sb_offer.is_some();
         let done = std::mem::take(&mut *self.done.lock().unwrap());
         let mut out = Vec::new();
+        let reports = crate::ai_channels::take_reports();
+        if !reports.is_empty() {
+            let kept = &mut self.store.settings.ai_reported;
+            kept.retain(|c| !reports.contains(c));
+            kept.extend(reports);
+            self.save_settings();
+        }
+        let reported: &[_] = if self.store.settings.hide_ai_channels { &self.store.settings.ai_reported } else { &[] };
+        if self.ai_reported != reported {
+            self.ai_reported = reported.to_vec();
+            crate::ai_channels::set_reported(reported);
+        }
         if self.store.settings.hide_ai_channels {
             crate::ai_channels::tick(now_ms);
             let rev = Some(crate::ai_channels::rev());
             if self.ai_rev != rev {
                 self.ai_rev = rev;
+                // Reported ones the list has by now: it hides them.
+                let before = self.store.settings.ai_reported.len();
+                self.store.settings.ai_reported.retain(|c| !crate::ai_channels::official(c));
+                if self.store.settings.ai_reported.len() != before {
+                    self.save_settings();
+                }
                 self.ai_list_changed(&mut out);
             }
         } else {

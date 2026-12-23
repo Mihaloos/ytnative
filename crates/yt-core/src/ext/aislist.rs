@@ -28,7 +28,7 @@ pub struct AiList {
 }
 
 /// FNV-1a: the same on every build, as the packed file outlives the app's version.
-fn hash(s: &str) -> u64 {
+pub fn hash(s: &str) -> u64 {
     s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3))
 }
 

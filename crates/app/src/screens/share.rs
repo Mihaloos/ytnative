@@ -2,9 +2,10 @@
 //! so a phone opens it in YouTube. "Report as AI channel" is the same screen with AiSList's form on
 //! GitHub, once the video's channel was looked up. BACK closes it.
 
-use crate::host::YtHost;
+use crate::host::{YtFx, YtHost};
+use crate::settings::ReportedChannel;
 use crate::ui;
-use plx_machine::machine::{Canon, Cx, Effects, EntryId, FocusKey, GroupId, Handled, LogicalState, Machine, ScreenEvent};
+use plx_machine::machine::{Canon, Cx, Edge, Effects, Fx, EntryId, FocusKey, GroupId, Handled, InputEvent, InputKind, Key, LogicalState, Machine, ScreenEvent};
 use plx_ui::frame::Budget;
 use plx_ui::qr::QrCode;
 use plx_ui::screen::{At, Dir, DrawFrame, Focusable, GroupSpec, Placed, RenderStrategy, Screen, Step};
@@ -40,7 +41,7 @@ impl LogicalState for State {
 }
 
 /// The form's address, or what to tell instead.
-type Found = Arc<Mutex<Option<Result<String, &'static str>>>>;
+type Found = Arc<Mutex<Option<Result<(String, ReportedChannel), &'static str>>>>;
 
 pub struct ShareScreen {
     entry: EntryId,
@@ -51,6 +52,8 @@ pub struct ShareScreen {
     /// "Report as AI channel": the look-up's answer, taken when the screen draws next.
     report: Option<Found>,
     problem: Option<&'static str>,
+    /// The channel reported: hidden on this TV, which OK takes back.
+    channel: Option<ReportedChannel>,
 }
 
 fn qr_of(url: &str) -> Option<QrCode> {
@@ -62,13 +65,13 @@ fn qr_of(url: &str) -> Option<QrCode> {
 
 impl ShareScreen {
     pub fn new(entry: EntryId, url: String, title: String) -> Self {
-        ShareScreen { entry, state: State(url.clone()), qr: qr_of(&url), url, title, report: None, problem: None }
+        ShareScreen { entry, state: State(url.clone()), qr: qr_of(&url), url, title, report: None, problem: None, channel: None }
     }
 
     pub fn report_ai(entry: EntryId, video_id: String, title: String, channel: Option<String>) -> Self {
         let found: Found = Arc::default();
         let (out, id) = (found.clone(), video_id.clone());
-        let look_up = move || crate::ai_channels::report_link(&id, channel.as_deref());
+        let look_up = move || crate::ai_channels::report(&id, channel.as_deref());
         if plx_base::task::spawn("report ai", move || {
             let r = look_up();
             *out.lock().unwrap() = Some(r);
@@ -78,7 +81,7 @@ impl ShareScreen {
         {
             *found.lock().unwrap() = Some(Err("The video's channel could not be found."));
         }
-        ShareScreen { entry, state: State(format!("ai {video_id}")), qr: None, url: String::new(), title, report: Some(found), problem: None }
+        ShareScreen { entry, state: State(format!("ai {video_id}")), qr: None, url: String::new(), title, report: Some(found), problem: None, channel: None }
     }
 
     fn draw_address(&self, p: plx_ui::Painter) {
@@ -86,7 +89,7 @@ impl ShareScreen {
         ui::text(p, "Scan the code with your phone to open it in YouTube.", 960.0, QR_FRAME.y + QR_FRAME.h + 115.0, 26, ui::DIM, ui::ALIGN_CENTER, false);
     }
 
-    fn draw_report(&self, p: plx_ui::Painter, m: &dyn plx_machine::machine::Measure) {
+    fn draw_report(&self, p: plx_ui::Painter, m: &dyn plx_machine::machine::Measure, s: &crate::settings::Settings) {
         let y = QR_FRAME.y + QR_FRAME.h;
         if self.qr.is_none() {
             ui::text(p, self.problem.unwrap_or("Loading\u{2026}"), 960.0, 480.0, 34, ui::WHITE, ui::ALIGN_CENTER, false);
@@ -97,13 +100,28 @@ impl ShareScreen {
             ui::text_cut(p, m, crate::i18n::tr(l), 960.0, y + 60.0 + 48.0 * i as f32, 1760.0, 30, ui::WHITE, ui::ALIGN_CENTER, false);
         }
         ui::text_raw(p, "github.com/Override92/AiSList", 960.0, y + 170.0, 26, ui::DIM, ui::ALIGN_CENTER, false);
+        if let Some(c) = self.channel.as_ref().filter(|_| s.hide_ai_channels) {
+            let hidden = s.ai_reported.contains(c);
+            let l = if hidden { "{} is hidden on this TV until AiSList has it. OK shows it again." } else { "{} is not hidden on this TV. OK hides it." };
+            ui::text_cut(p, m, &crate::i18n::tr(l).replace("{}", &c.name), 960.0, y + 232.0, 1760.0, 28, ui::accent(), ui::ALIGN_CENTER, true);
+        }
     }
 }
 
 impl Machine<YtHost> for ShareScreen {
     type Ev = ScreenEvent<YtHost>;
-    fn step(&mut self, ev: &Self::Ev, _cx: &Cx<'_, YtHost>, _fx: &mut Effects<'_, YtHost>) -> Handled {
+    fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, YtHost>, fx: &mut Effects<'_, YtHost>) -> Handled {
         match ev {
+            ScreenEvent::Input(InputEvent { kind: InputKind::Key { key: Key::Ok, edge: Edge::Down, .. }, .. }) if cx.views.store.settings.hide_ai_channels && self.channel.is_some() => {
+                if let Some(c) = self.channel.clone() {
+                    fx.push(Fx::App(YtFx::EditSettings(Box::new(move |s| match s.ai_reported.iter().position(|x| *x == c) {
+                        Some(i) => drop(s.ai_reported.remove(i)),
+                        None => s.ai_reported.push(c),
+                    }))));
+                }
+                fx.invalidate(plx_machine::present::Provenance::Input);
+                Handled::Yes
+            }
             ScreenEvent::Input(_) => Handled::No,
             _ => Handled::Yes,
         }
@@ -141,7 +159,8 @@ impl Screen<YtHost> for ShareScreen {
     }
     fn prepare(&mut self, _b: &mut Budget, _cx: &Cx<'_, YtHost>) {
         match self.report.as_ref().and_then(|r| r.lock().unwrap().take()) {
-            Some(Ok(url)) => {
+            Some(Ok((url, channel))) => {
+                self.channel = Some(channel);
                 self.qr = qr_of(&url);
                 self.url = url;
             }
@@ -160,7 +179,7 @@ impl Screen<YtHost> for ShareScreen {
             qr.draw(p, QR_FRAME);
         }
         if self.report.is_some() {
-            self.draw_report(p, m);
+            self.draw_report(p, m, &f.cx.views.store.settings);
         } else {
             self.draw_address(p);
         }

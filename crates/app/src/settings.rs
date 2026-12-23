@@ -349,6 +349,16 @@ pub enum SbAction {
     Ask,
 }
 
+/// A channel reported as AI (`Settings::ai_reported`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReportedChannel {
+    pub name: String,
+    /// Its address (".../@handle"), and its id when known: cards name one or the other.
+    pub url: String,
+    pub id: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -521,6 +531,8 @@ pub struct Settings {
     pub hide_members_only: bool,
     /// Channels on AiSList stay out of what YouTube recommends (`crate::ai_channels`).
     pub hide_ai_channels: bool,
+    /// Channels reported to AiSList from here: hidden like the listed ones until the list has them.
+    pub ai_reported: Vec<ReportedChannel>,
     pub blocked_channels: Vec<String>,
     /// "auto" (YouTube's account setting decides), "on" or "off" (no history pings, no resume
     /// positions saved).
@@ -733,6 +745,7 @@ impl Default for Settings {
             hide_mixes: false,
             hide_members_only: false,
             hide_ai_channels: true,
+            ai_reported: Vec::new(),
             blocked_channels: Vec::new(),
             watch_history: "auto".into(),
             search_history: true,
