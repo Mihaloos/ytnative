@@ -412,7 +412,7 @@ fn all_items(page: SettingsPage, s: &Settings) -> Vec<Item> {
             Opt("Subtitles per channel", |s| on_off(s.subtitles_per_channel), |s, _| s.subtitles_per_channel = !s.subtitles_per_channel),
             Opt("Auto-translate when missing", |s| on_off(s.subtitle_auto_translate), |s, _| s.subtitle_auto_translate = !s.subtitle_auto_translate),
             Opt("Size", |s| s.subtitle_size.to_string(), |s, d| s.subtitle_size = cycle(&[32, 38, 44, 52, 60, 72], s.subtitle_size, d)),
-            Opt("Colour", |s| s.subtitle_color.clone(), |s, d| {
+            Opt(SUBTITLE_COLOUR, |s| s.subtitle_color.clone(), |s, d| {
                 const C: &[&str] = &["white", "light gray", "gray", "dark gray", "yellow", "light yellow", "cyan", "green", "orange", "pink"];
                 let i = C.iter().position(|c| *c == s.subtitle_color).unwrap_or(0) as i32;
                 s.subtitle_color = C[((i + d).rem_euclid(C.len() as i32)) as usize].into();
@@ -457,6 +457,7 @@ fn all_items(page: SettingsPage, s: &Settings) -> Vec<Item> {
             Opt("Return YouTube Dislike", |s| on_off(s.return_dislikes), |s, _| s.return_dislikes = !s.return_dislikes),
         ],
         SettingsPage::Content => vec![
+            Opt("Hide AI channels (AiSList)", |s| on_off(s.hide_ai_channels), |s, _| s.hide_ai_channels = !s.hide_ai_channels),
             Opt("Hide Shorts everywhere", |s| on_off(s.hide_shorts_everywhere), |s, _| s.hide_shorts_everywhere = !s.hide_shorts_everywhere),
             Opt("Hide Shorts on Home", |s| on_off(s.hide_shorts_home), |s, _| s.hide_shorts_home = !s.hide_shorts_home),
             Opt("Hide Shorts in Subscriptions", |s| on_off(s.hide_shorts_subscriptions), |s, _| s.hide_shorts_subscriptions = !s.hide_shorts_subscriptions),
@@ -503,7 +504,11 @@ fn all_items(page: SettingsPage, s: &Settings) -> Vec<Item> {
                 }),
                 Opt("Continue watching on Home", |s| on_off(s.continue_watching_home), |s, _| s.continue_watching_home = !s.continue_watching_home),
                 Opt("Remember position in Subscriptions", |s| on_off(s.remember_subs_position), |s, _| s.remember_subs_position = !s.remember_subs_position),
-                Opt("Black background (OLED)", |s| on_off(s.black_background), |s, _| s.black_background = !s.black_background),
+                Opt(BACKGROUND, |s| s.background_name().into(), |s, d| {
+                    let mut name = s.background_name().to_string();
+                    cycle_str(&ui::BACKGROUNDS.map(|b| b.0), &mut name, d);
+                    s.set_background_name(&name);
+                }),
                 Opt("Blank screen when idle (OLED)", |s| match s.idle_blank_secs {
                     0 => "Off".into(),
                     n if n < 60 => format!("{n} {}", crate::i18n::tr("seconds")),
@@ -1089,7 +1094,11 @@ impl Machine<YtHost> for SettingsScreen {
                     match self.values(i, cx) {
                         Some((v, cur)) if v.len() > 2 => {
                             let anchor = self.list.place(*e, n, Some(i)).map(|p| p.rect).unwrap_or(self.list.rect);
-                            self.choice = Some(ui::ChoiceBox::new(self.list.entry, i, v, cur, anchor));
+                            let sample = match self.rows(cx).get(i) {
+                                Some(Item::Opt(label, ..)) => sample_of(label),
+                                _ => |_: &str| None,
+                            };
+                            self.choice = Some(ui::ChoiceBox::new(self.list.entry, i, v, cur, anchor).swatches(sample));
                             fx.invalidate(plx_machine::present::Provenance::Input);
                         }
                         _ => self.change(i, 1, cx, fx),
@@ -1381,8 +1390,8 @@ impl SettingsScreen {
                     } else {
                         let c = chevron(p, right, r, ink);
                         let w = c + value(p, m, crate::i18n::tr(&v), right - c, ty, r.w, ink, focused);
-                        // The accent colour: a sample of it before its name.
-                        match ui::accent_named(&v).filter(|_| *label == ACCENT) {
+                        // A colour: a sample of it before its name.
+                        match sample_of(label)(&v) {
                             Some(col) => {
                                 let d = TEXT as f32;
                                 ui::swatch(p, right - w - 16.0 - d, r.y + r.h / 2.0, d, col);
@@ -1446,8 +1455,19 @@ impl SettingsScreen {
     }
 }
 
-/// The accent colour option (its row draws a sample of the colour).
+/// The options whose values are colours: their row and their list draw a sample of each.
 const ACCENT: &str = "Accent colour";
+const BACKGROUND: &str = "Background colour";
+const SUBTITLE_COLOUR: &str = "Colour";
+
+fn sample_of(label: &str) -> fn(&str) -> Option<[f32; 4]> {
+    match label {
+        ACCENT => ui::accent_named,
+        BACKGROUND => ui::background_named,
+        SUBTITLE_COLOUR => ui::subtitle_colour_named,
+        _ => |_| None,
+    }
+}
 
 /// An on / off switch with its top-left at x, y.
 fn switch(p: Painter, x: f32, y: f32, on: bool, focused: bool) {

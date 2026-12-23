@@ -146,6 +146,8 @@ pub struct ExtrasPrefs {
     pub sponsorblock: bool,
     pub categories: Vec<yt_core::ext::sponsorblock::Category>,
     pub dislikes: bool,
+    /// Leave the channels on AiSList out of the suggestions and the autoplay pick.
+    pub hide_ai: bool,
     /// Use the subtitle state remembered for the video's channel, if any.
     pub channel_subtitles: bool,
     /// Report the playback to YouTube's watch history.
@@ -1335,12 +1337,20 @@ pub(crate) fn load_extras(video_id: &str, session: &Mutex<Option<yt_core::sessio
     }
     publish(&ex);
     match crate::host::with_session(session, |s| Ok((s.watch(video_id, prefs.playlist.as_deref())?, s.signed_in()))) {
-        Ok((w, signed_in)) => {
+        Ok((mut w, signed_in)) => {
             // The channel's bell as YouTube has it decides whether the Notifications section
             // shows its new videos ("All": yes; other choices, or not subscribed: no).
             if signed_in {
                 if let Err(e) = yt_core::bell_channels::sync(&w.channel_id, &w.channel_name, w.subscribed, &w.notifications) {
                     crate::log(&format!("bell channels: {e:#}"));
+                }
+            }
+            if prefs.hide_ai && crate::ai_channels::clean_watch(&mut w) {
+                // The page shows meanwhile; the pick is needed only when the video ends.
+                ex.watch = Some(w.clone());
+                publish(&ex);
+                if w.autoplay_next.as_ref().is_some_and(|p| crate::ai_channels::look_up(&p.id)) {
+                    crate::ai_channels::replace_pick(&mut w);
                 }
             }
             ex.watch = Some(w);

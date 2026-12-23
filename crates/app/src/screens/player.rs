@@ -1621,18 +1621,7 @@ impl Screen<YtHost> for PlayerScreen {
                 let face = match s.subtitle_font.as_str() { "sans" => 1, "serif" => 2, "mono" => 3, "roboto" => 4, _ => 0 };
                 // Bold faces are 1..4, regular ones 5..8; -1 is the app font's regular weight.
                 SUB_FACE.with(|c| c.set(match (face, s.subtitle_bold) { (0, true) => 0, (0, false) => -1, (f, true) => f, (f, false) => f + 4 }));
-                let ink = match s.subtitle_color.as_str() {
-                    "light gray" => [0.85, 0.85, 0.85, 1.0],
-                    "gray" => [0.70, 0.70, 0.70, 1.0],
-                    "dark gray" => [0.52, 0.52, 0.52, 1.0],
-                    "yellow" => [1.0, 0.92, 0.25, 1.0],
-                    "light yellow" => [1.0, 0.97, 0.70, 1.0],
-                    "cyan" => [0.45, 0.95, 1.0, 1.0],
-                    "green" => [0.55, 1.0, 0.55, 1.0],
-                    "orange" => [1.0, 0.72, 0.35, 1.0],
-                    "pink" => [1.0, 0.65, 0.85, 1.0],
-                    _ => ui::WHITE,
-                };
+                let ink = ui::subtitle_colour_named(&s.subtitle_color).unwrap_or(ui::WHITE);
                 if ui::comments_open() {
                     // On the shrunk video beside the comments.
                     draw_caption_at(p, f.measure, &cue.text, (s.subtitle_size as f32 * 0.7) as i32, 1080.0 - 882.0 + s.subtitle_bottom_offset as f32 * 0.6, ink, (618.0, 1100.0));

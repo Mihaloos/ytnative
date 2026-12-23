@@ -1488,6 +1488,9 @@ impl Machine<YtHost> for MenuScreen {
                         Some((v, cur)) => {
                             let anchor = self.list.place(*e, n, Some(i)).map(|p| p.rect).unwrap_or(self.list.rect);
                             self.choice = Some(ui::ChoiceBox::new(self.list.entry, i, v, cur, anchor).raw(matches!(act, Act::AudioTrack | Act::Quality | Act::Subtitles)));
+                            if matches!(act, Act::SubColor) {
+                                self.choice = self.choice.take().map(|c| c.swatches(ui::subtitle_colour_named));
+                            }
                             fx.invalidate(plx_machine::present::Provenance::Input);
                         }
                         None => self.run(&act, 1, cx, fx),

@@ -33,6 +33,9 @@ pub struct Item {
     pub lines: Vec<String>,
     /// Channel name when it can be told apart from the other metadata.
     pub channel: Option<String>,
+    /// The channel's id ("UC..."), where the card carries it: Home's video cards do not.
+    #[serde(default)]
+    pub channel_id: Option<String>,
     pub thumbnail: Option<String>,
     /// "12:34", "LIVE", "SHORTS", "UPCOMING".
     pub badge: Option<String>,

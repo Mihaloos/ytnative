@@ -399,6 +399,21 @@ pub fn card_style(cols: usize, width: f32, gap: f32) -> plx_ui::card_row::RowSty
     plx_ui::card_row::RowStyle { w, h: (w * 9.0 / 16.0).floor(), gap, ..plx_ui::card_row::RowStyle::HOME }
 }
 
+/// How much taller than wide a Short's card is (YouTube's own pictures of them: 405x608).
+const SHORT_ASPECT: f32 = 1.5;
+
+/// The upright cards of a row of Shorts, for a page that shows `cols` videos across: a few more
+/// fit, and they stay lower than the screen's half.
+pub fn short_cols(cols: usize) -> usize {
+    cols + 3
+}
+
+/// [`card_style`] for Shorts.
+pub fn short_style(cols: usize, width: f32, gap: f32) -> plx_ui::card_row::RowStyle {
+    let s = card_style(short_cols(cols), width, gap);
+    plx_ui::card_row::RowStyle { h: (s.w * SHORT_ASPECT).floor(), ..s }
+}
+
 /// Comments panels open over the player (the player hides its controls, shrinks its captions).
 pub static COMMENTS_OPEN: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
@@ -510,30 +525,43 @@ pub fn wheel_scrolls_page(screen: Option<&str>) -> bool {
     }
 }
 
-static BLACK_BG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The page backgrounds by the names settings keep; the first is the default, a dark slate
+/// (SmartTube draws its lists on black; a hair of lift keeps cards and panels readable on LCDs
+/// too). All dark: the text is white.
+pub const BACKGROUNDS: [(&str, (f32, f32, f32)); 8] = [
+    ("dark gray", (0.063, 0.066, 0.078)),
+    ("black", (0.0, 0.0, 0.0)),
+    ("blue", (0.035, 0.070, 0.165)),
+    ("teal", (0.020, 0.110, 0.125)),
+    ("green", (0.030, 0.110, 0.060)),
+    ("purple", (0.105, 0.050, 0.165)),
+    ("red", (0.150, 0.035, 0.050)),
+    ("brown", (0.125, 0.080, 0.045)),
+];
 
-/// The app's ground: a dark slate (SmartTube draws its lists on black; a hair of lift keeps
-/// cards and panels readable on LCDs too).
-pub const GROUND: (f32, f32, f32) = (0.063, 0.066, 0.078);
+static BACKGROUND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-pub fn set_black_background(on: bool) {
-    BLACK_BG.store(on, std::sync::atomic::Ordering::Relaxed);
-    plx_gfx::gfx::tokens::set_clear_black(on);
-    plx_gfx::gfx::tokens::set_clear_app(GROUND);
+pub fn set_background(name: &str) {
+    let i = BACKGROUNDS.iter().position(|b| b.0 == name).unwrap_or(0);
+    BACKGROUND.store(i as u8, std::sync::atomic::Ordering::Relaxed);
+    let c = BACKGROUNDS[i].1;
+    plx_gfx::gfx::tokens::set_clear_black(c == (0.0, 0.0, 0.0));
+    plx_gfx::gfx::tokens::set_clear_app(c);
+}
+
+/// The sample of a background: its colour, lifted, as a small dot of the real one reads as black.
+pub fn background_named(name: &str) -> Option<[f32; 4]> {
+    BACKGROUNDS.iter().find(|b| b.0 == name).map(|(_, c)| [c.0 * 2.6, c.1 * 2.6, c.2 * 2.6, 1.0])
 }
 
 /// The ground pages fade through, for this frame: black whatever the setting when `dark`.
 pub fn ground_black(dark: bool) {
-    plx_gfx::gfx::tokens::set_clear_black(dark || BLACK_BG.load(std::sync::atomic::Ordering::Relaxed));
+    plx_gfx::gfx::tokens::set_clear_black(dark || bg_rgb() == (0.0, 0.0, 0.0));
 }
 
-/// The page background: the app's ground, or true black (OLED setting).
+/// The page background ("Background colour").
 pub fn bg_rgb() -> (f32, f32, f32) {
-    if BLACK_BG.load(std::sync::atomic::Ordering::Relaxed) {
-        (0.0, 0.0, 0.0)
-    } else {
-        GROUND
-    }
+    BACKGROUNDS[BACKGROUND.load(std::sync::atomic::Ordering::Relaxed) as usize % BACKGROUNDS.len()].1
 }
 
 /// The accent colours by the names settings keep (`red` is the default).
@@ -547,6 +575,23 @@ pub fn set_accent(name: &str) {
 /// The colour an accent name stands for (None: not an accent name).
 pub fn accent_named(name: &str) -> Option<[f32; 4]> {
     ACCENT_NAMES.iter().position(|n| *n == name).map(|i| ACCENTS[i])
+}
+
+/// The subtitles' colour by the names settings keep.
+pub fn subtitle_colour_named(name: &str) -> Option<[f32; 4]> {
+    Some(match name {
+        "white" => WHITE,
+        "light gray" => [0.85, 0.85, 0.85, 1.0],
+        "gray" => [0.70, 0.70, 0.70, 1.0],
+        "dark gray" => [0.52, 0.52, 0.52, 1.0],
+        "yellow" => [1.0, 0.92, 0.25, 1.0],
+        "light yellow" => [1.0, 0.97, 0.70, 1.0],
+        "cyan" => [0.45, 0.95, 1.0, 1.0],
+        "green" => [0.55, 1.0, 0.55, 1.0],
+        "orange" => [1.0, 0.72, 0.35, 1.0],
+        "pink" => [1.0, 0.65, 0.85, 1.0],
+        _ => return None,
+    })
 }
 
 /// A colour sample: a filled dot with a faint ring, so a dark colour still shows on the panel.
@@ -869,7 +914,8 @@ impl CardSource<YtHost> for CardsSrc<'_> {
         self.cards.iter().position(|c| c.elem == *e)
     }
     fn art(&self, i: usize) -> Art<'_> {
-        Art::Thumb { sid: 0, key: &self.cards[i].thumb, res: (480, 270) }
+        let res = if self.cards[i].item.kind == yt_core::model::ItemKind::Short { (405, 608) } else { (480, 270) };
+        Art::Thumb { sid: 0, key: &self.cards[i].thumb, res }
     }
     fn label(&self, i: usize) -> TileLabel {
         if titles_under() {
@@ -1231,6 +1277,8 @@ pub struct ChoiceBox {
     pub list: VList,
     /// The values are content (audio track names): shown as given, not translated.
     pub raw: bool,
+    /// The colour a value stands for, shown before it.
+    pub swatch: fn(&str) -> Option<[f32; 4]>,
 }
 
 pub const CHOICE_BASE: u32 = 0x7f00_0000;
@@ -1259,7 +1307,13 @@ impl ChoiceBox {
             current,
             list: VList { entry, group: CHOICE_GROUP, base: CHOICE_BASE, rect: Rect::new(x + 8.0, y + 8.0, w - 16.0, h - 16.0), row_h: ROW_H, text_size: 26, top: Default::default() },
             raw: false,
+            swatch: |_| None,
         }
+    }
+    /// The values are names of colours.
+    pub fn swatches(mut self, f: fn(&str) -> Option<[f32; 4]>) -> ChoiceBox {
+        self.swatch = f;
+        self
     }
     /// Values shown as given (see [`ChoiceBox::raw`]).
     pub fn raw(mut self, on: bool) -> ChoiceBox {
@@ -1279,7 +1333,7 @@ impl ChoiceBox {
             .enumerate()
             .map(|(i, o)| {
                 let label = if self.raw { o.clone() } else { crate::i18n::tr(o).to_string() };
-                Row::new(label).value(if i == self.current { "\u{2713}" } else { "" }).active(i == self.current).swatch(if self.raw { None } else { accent_named(o) }).raw()
+                Row::new(label).value(if i == self.current { "\u{2713}" } else { "" }).active(i == self.current).swatch(if self.raw { None } else { (self.swatch)(o) }).raw()
             })
             .collect();
         self.list.draw(p, f.measure, &rows, self.list.focused(f.cx, rows.len()));

@@ -665,6 +665,7 @@ pub fn entry_item(e: &FeedEntry, now: u64) -> Item {
         title: e.title.clone(),
         lines,
         channel: Some(e.channel_title.clone()).filter(|c| !c.is_empty()),
+        channel_id: None,
         thumbnail: Some(
             e.thumbnail.clone().unwrap_or_else(|| format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", e.video_id)),
         ),

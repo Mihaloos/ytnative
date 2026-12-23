@@ -477,6 +477,8 @@ enum Work {
     Playlists(u64, String, Vec<yt_core::actions::PlaylistOption>),
     /// DeArrow replacements: (video id, title, thumbnail url).
     Branding(Vec<(String, Option<String>, Option<String>)>),
+    /// Some of this page's videos turned out to be a listed AI channel's (`AppRig::ai_shown`).
+    AiChecked(FeedKey),
     Comments { video_id: String, page: Result<yt_core::comments::CommentsPage, String>, append: bool },
     VideoInfo(u64, String, Result<yt_core::watch::WatchInfo, String>),
     /// `epoch`: `AppRig::feeds_epoch` when asked; a page of an older epoch (asked before the feeds
@@ -642,6 +644,10 @@ pub struct AppRig {
     /// The search words suggestions were last asked for, and the number of that request: an
     /// older one's answer is dropped.
     suggest_for: String,
+    /// Loaded pages the listed AI channels are left out of, and who asked for them.
+    ai_pages: std::collections::HashMap<FeedKey, Addr>,
+    /// `ai_channels::rev` those pages were checked against (None: the setting is off).
+    ai_rev: Option<u32>,
     suggest_seq: Arc<std::sync::atomic::AtomicU64>,
     /// Engine B refused a speed change this run: videos wanting a speed other than 1x go to the
     /// system player.
@@ -851,6 +857,8 @@ impl AppRig {
             speed_picked: false,
             library_failed: None,
             suggest_for: String::new(),
+            ai_pages: Default::default(),
+            ai_rev: None,
             suggest_seq: Default::default(),
             pending_private: None,
             private_video: None,
@@ -1559,7 +1567,7 @@ impl AppRig {
         self.now_ms = now_ms;
         crate::ui::set_accent(&self.store.settings.accent);
         crate::ui::set_card_cols(self.store.settings.card_columns);
-        crate::ui::set_black_background(self.store.settings.black_background);
+        crate::ui::set_background(self.store.settings.background_name());
         {
             let account = self.store.account_id();
             // Another account in use, however it came (a switch, a sign-in, the current one
@@ -1903,6 +1911,16 @@ impl AppRig {
         self.store.sb_offered = self.sb_offer.is_some();
         let done = std::mem::take(&mut *self.done.lock().unwrap());
         let mut out = Vec::new();
+        if self.store.settings.hide_ai_channels {
+            crate::ai_channels::tick(now_ms);
+            let rev = Some(crate::ai_channels::rev());
+            if self.ai_rev != rev {
+                self.ai_rev = rev;
+                self.ai_list_changed(&mut out);
+            }
+        } else {
+            self.ai_rev = None;
+        }
         for (addr, work) in done {
             match work {
                 Work::Page { epoch, .. } | Work::Shelf { epoch, .. } | Work::ContinueHistory { epoch, .. } if epoch != self.feeds_epoch => {
@@ -2005,6 +2023,7 @@ impl AppRig {
                             self.empty_page_tries.remove(&key);
                         }
                         self.dearrow(addr, &key, before..n);
+                        self.ai_shown(addr, &key, before..n);
                         if key == FeedKey::Section(Section::Subscriptions) {
                             self.restore_subs(addr.to, append);
                         }
@@ -2029,7 +2048,8 @@ impl AppRig {
                                 }
                             }
                         }
-                        self.dearrow(addr, &key, added);
+                        self.dearrow(addr, &key, added.clone());
+                        self.ai_shown(addr, &key, added);
                         out.push((addr, YtMsg::Loaded(key)));
                     }
                     Err(e) => {
@@ -2100,6 +2120,11 @@ impl AppRig {
                         self.store.playlist_options.insert(v, opts);
                     }
                     out.push((addr, YtMsg::Acted));
+                }
+                Work::AiChecked(key) => {
+                    if self.store.settings.hide_ai_channels && self.store.drop_ai_cards(&key) {
+                        out.push((addr, YtMsg::Acted));
+                    }
                 }
                 Work::Branding(list) => {
                     for (vid, title, thumb) in list {
@@ -2354,6 +2379,61 @@ impl AppRig {
                 }
             });
         });
+    }
+
+    /// Cards a page just got, where the listed AI channels are left out: those that name no
+    /// channel are looked up by their video, and the listed ones go as each group is done.
+    fn ai_shown(&mut self, addr: Addr, key: &FeedKey, range: std::ops::Range<usize>) {
+        if !key.recommends() {
+            return;
+        }
+        self.ai_pages.retain(|k, _| self.store.feeds.contains_key(k));
+        self.ai_pages.insert(key.clone(), addr);
+        if !self.store.settings.hide_ai_channels {
+            return;
+        }
+        let cards = self.store.cards(key);
+        let own = self.store.feed(key).filter(|f| f.continue_row).map_or(0, |f| f.shelves[0].range.end);
+        let end = range.end.min(cards.len());
+        let ids: Vec<String> = cards[range.start.max(own).min(end)..end].iter().filter(|c| crate::ai_channels::needs_lookup(&c.item)).map(|c| c.item.id.clone()).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let (done, key) = (self.done.clone(), key.clone());
+        let _ = plx_base::task::spawn("ai channels", move || {
+            let run = |part: &[String]| {
+                for group in part.chunks(BRANDING_GROUP) {
+                    if group.iter().filter(|id| crate::ai_channels::look_up(id)).count() > 0 {
+                        done.lock().unwrap().push((addr, Work::AiChecked(key.clone())));
+                        plx_machine::present::wake_from_worker();
+                    }
+                }
+            };
+            let run = &run;
+            std::thread::scope(|sc| {
+                for part in ids.chunks(ids.len().div_ceil(BRANDING_WORKERS)) {
+                    if std::thread::Builder::new().name("ai-part".into()).spawn_scoped(sc, move || run(part)).is_err() {
+                        run(part);
+                    }
+                }
+            });
+        });
+    }
+
+    /// The list came or changed, or "Hide AI channels" was switched on: the pages already loaded
+    /// are checked against it.
+    fn ai_list_changed(&mut self, out: &mut Vec<(Addr, YtMsg)>) {
+        let pages: Vec<(FeedKey, Addr)> = self.ai_pages.iter().map(|(k, a)| (k.clone(), *a)).collect();
+        for (key, addr) in pages {
+            if self.store.feed(&key).is_none() {
+                self.ai_pages.remove(&key);
+                continue;
+            }
+            if self.store.drop_ai_cards(&key) {
+                out.push((addr, YtMsg::Acted));
+            }
+            self.ai_shown(addr, &key, 0..usize::MAX);
+        }
     }
 
     /// SponsorBlock is off for the playing video's channel.
@@ -3114,6 +3194,7 @@ impl AppRig {
                 .cloned()
                 .collect(),
             dislikes: s.return_dislikes,
+            hide_ai: s.hide_ai_channels,
             channel_subtitles: s.subtitles_per_channel,
             history: self.history_for(&video_id),
             playlist: playlist.clone(),

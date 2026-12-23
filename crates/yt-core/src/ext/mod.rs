@@ -4,6 +4,7 @@
 //! Every call is blocking and meant for a worker thread. Pass the `reqwest::blocking::Client` you
 //! already have (e.g. `Session::http`).
 
+pub mod aislist;
 pub mod cache;
 pub mod dearrow;
 pub mod oembed;
@@ -41,7 +42,8 @@ pub struct Ext {
     sponsor: TtlCache<String, Vec<sponsorblock::Segment>>,
     branding: TtlCache<String, Option<dearrow::Branding>>,
     votes: TtlCache<String, Option<ryd::Votes>>,
-    titles: TtlCache<String, Option<String>>,
+    /// Titles and channels as oEmbed tells them.
+    videos: TtlCache<String, Option<oembed::OEmbed>>,
 }
 
 impl Ext {
@@ -52,7 +54,7 @@ impl Ext {
             sponsor: TtlCache::new(hour, 64),
             branding: TtlCache::new(hour, 1024),
             votes: TtlCache::new(Duration::from_secs(600), 256),
-            titles: TtlCache::new(Duration::from_secs(6 * 3600), 1024),
+            videos: TtlCache::new(Duration::from_secs(6 * 3600), 1024),
         }
     }
 
@@ -71,6 +73,16 @@ impl Ext {
     }
 
     pub fn original_title(&self, video_id: &str) -> Result<Option<String>> {
-        self.titles.get_or_try_insert_with(video_id.to_string(), || oembed::original_title(&self.http, video_id))
+        Ok(self.oembed(video_id)?.map(|o| o.title))
+    }
+
+    fn oembed(&self, video_id: &str) -> Result<Option<oembed::OEmbed>> {
+        self.videos.get_or_try_insert_with(video_id.to_string(), || oembed::fetch(&self.http, video_id))
+    }
+
+    /// The address of a video's channel ("https://www.youtube.com/@handle"), for the cards that
+    /// carry no channel id (Home's).
+    pub fn channel_url(&self, video_id: &str) -> Result<Option<String>> {
+        Ok(self.oembed(video_id)?.map(|o| o.author_url).filter(|u| !u.is_empty()))
     }
 }

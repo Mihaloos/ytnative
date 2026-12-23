@@ -27,8 +27,10 @@ const NAV_W: f32 = 390.0;
 
 /// The grid keeps its scroll while focus is on the sidebar: opening the sidebar over a list scrolled
 /// down (Notifications, Channels...) must not send the list to its top and back again when it closes.
-fn spec() -> GridSpec {
-    GridSpec { home_when_unfocused: false, ..GridSpec::new(150.0, 96.0).columns(ui::card_cols(), ui::card_style(ui::card_cols(), ROW_W, 40.0), LEFT) }
+fn spec(shorts: bool) -> GridSpec {
+    let n = ui::card_cols();
+    let (cols, style) = if shorts { (ui::short_cols(n), ui::short_style(n, ROW_W, 40.0)) } else { (n, ui::card_style(n, ROW_W, 40.0)) };
+    GridSpec { home_when_unfocused: false, ..GridSpec::new(150.0, 96.0).columns(cols, style, LEFT) }
 }
 const G_NAV: GroupId = GroupId(1);
 const G_GRID: GroupId = GroupId(2);
@@ -53,8 +55,19 @@ static SHELF_STYLES: std::sync::LazyLock<[RowStyle; 3]> = std::sync::LazyLock::n
     [3usize, 4, 5].map(|c| RowStyle { margin_x: LEFT, ..ui::card_style(c, ROW_W, 40.0) })
 });
 
-fn shelf_style() -> &'static RowStyle {
-    &SHELF_STYLES[ui::card_cols() - 3]
+/// The same for rows of Shorts: upright cards, as YouTube shows them.
+static SHORT_STYLES: std::sync::LazyLock<[RowStyle; 3]> = std::sync::LazyLock::new(|| {
+    [3usize, 4, 5].map(|c| RowStyle { margin_x: LEFT, ..ui::short_style(c, ROW_W, 40.0) })
+});
+
+fn shelf_style(shorts: bool) -> &'static RowStyle {
+    let styles = if shorts { &SHORT_STYLES } else { &SHELF_STYLES };
+    &styles[ui::card_cols() - 3]
+}
+
+/// A row of nothing but Shorts.
+fn all_shorts(cards: &[crate::store::Card]) -> bool {
+    !cards.is_empty() && cards.iter().all(|c| c.item.kind == yt_core::model::ItemKind::Short)
 }
 const SPACER: usize = usize::MAX;
 /// Room above the first row (the page title).
@@ -74,8 +87,9 @@ impl StackPage<YtHost> for Rows {
     fn sections(&self, cx: &Cx<'_, YtHost>, out: &mut Vec<SectionSpec<usize>>) {
         out.push(SectionSpec::new(SPACER, Kind::Custom { height: ROWS_TOP, focusable: false }, GroupId(90)));
         if let Some(f) = cx.views.store.feed(&self.key) {
-            for i in 0..f.shelves.len() {
-                out.push(SectionSpec::new(i, Kind::Shelf { style: shelf_style(), heading: 56.0 }, GroupId(100 + i as u32)));
+            for (i, row) in f.shelves.iter().enumerate() {
+                let style = shelf_style(all_shorts(&f.cards[row.range.clone()]));
+                out.push(SectionSpec::new(i, Kind::Shelf { style, heading: 56.0 }, GroupId(100 + i as u32)));
             }
         }
     }
@@ -236,7 +250,7 @@ impl BrowseScreen {
         BrowseScreen {
             entry,
             nav: VList { entry, group: G_NAV, base: NAV_BASE, rect: Rect::new(24.0, 150.0, 340.0, 860.0), row_h: 68.0, text_size: 30, top: Default::default() },
-            grid: Grid::new(entry, spec()),
+            grid: Grid::new(entry, spec(section == Section::Shorts)),
             cols: ui::card_cols(),
             stack: Stack::new(entry).clipped(Rect::new(0.0, 0.0, 1920.0, 1080.0)),
             rows: Rows { key: FeedKey::Section(section) },
@@ -266,6 +280,11 @@ impl BrowseScreen {
         }
     }
 
+    /// The Shorts section is on screen: a grid of upright cards.
+    fn shorts_page(&self) -> bool {
+        self.key() == FeedKey::Section(Section::Shorts)
+    }
+
     /// The sidebar row of what is on screen.
     fn is_shown(&self, item: &NavItem) -> bool {
         match (&self.shown, item) {
@@ -289,7 +308,7 @@ impl BrowseScreen {
 
     /// New grid and rows for what is now on screen.
     fn relayout(&mut self) {
-        self.grid = Grid::new(self.entry, spec());
+        self.grid = Grid::new(self.entry, spec(self.shorts_page()));
         self.cols = ui::card_cols();
         self.stack = Stack::new(self.entry).clipped(Rect::new(0.0, 0.0, 1920.0, 1080.0));
         self.rows = Rows { key: self.key() };
@@ -604,7 +623,7 @@ impl Machine<YtHost> for BrowseScreen {
                 // Back from settings with another card size: rebuild the layouts.
                 if self.cols != ui::card_cols() {
                     self.cols = ui::card_cols();
-                    self.grid = Grid::new(self.entry, spec());
+                    self.grid = Grid::new(self.entry, spec(self.shorts_page()));
                     self.stack = Stack::new(self.entry).clipped(Rect::new(0.0, 0.0, 1920.0, 1080.0));
                 }
                 // Back from sign-in or settings: feeds may have been cleared. Signed out, an empty
@@ -1005,6 +1024,7 @@ mod tests {
     /// scrolled down (Notifications, Channels...) stays where it is under the sidebar.
     #[test]
     fn the_grid_keeps_its_scroll_while_the_sidebar_has_focus() {
-        assert!(!super::spec().home_when_unfocused);
+        assert!(!super::spec(false).home_when_unfocused);
+        assert!(!super::spec(true).home_when_unfocused);
     }
 }

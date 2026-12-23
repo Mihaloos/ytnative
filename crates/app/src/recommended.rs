@@ -152,15 +152,22 @@ fn cards() -> anyhow::Result<Vec<Item>> {
     let source = crate::settings::Settings::load();
     let mut session = yt_core::session::Session::new()?;
     let signed_in = session.signed_in();
+    // The channels on AiSList stay out of what YouTube recommends, not of what the viewer chose.
+    let ai = |mut items: Vec<Item>| {
+        if source.hide_ai_channels {
+            crate::ai_channels::retain_unlisted(&mut items);
+        }
+        items
+    };
     let mut items = if let Some((id, params, _)) = source.home_row_channel() {
         pick(&session.browse(&id, params.as_deref())?, true)
     } else if source.home_row_is_recommended() {
-        pick(&session.home()?, true)
+        ai(pick(&session.home()?, true))
     } else if signed_in {
         pick(&session.subscriptions()?, true)
     } else {
         // Signed out there is no Subscriptions feed: Home's first row, as before.
-        pick(&session.home()?, false)
+        ai(pick(&session.home()?, false))
     };
     // "Hide members-only videos" reaches the row too.
     if source.hide_members_only {

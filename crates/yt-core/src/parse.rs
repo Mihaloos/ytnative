@@ -210,6 +210,7 @@ fn tile(t: &Value) -> Option<Item> {
         .as_array()
         .and_then(|is| is.iter().filter_map(|i| text(&i["lineItemRenderer"]["text"])).map(|s| s.trim().to_string()).find(|s| !s.is_empty() && s != "•"))
         .filter(|_| matches!(kind, ItemKind::Video | ItemKind::Live | ItemKind::Upcoming));
+    let menu = crate::actions::menu_actions(t);
     Some(Item {
         kind,
         id,
@@ -224,7 +225,8 @@ fn tile(t: &Value) -> Option<Item> {
         resume_secs: start_secs(&t["onSelectCommand"]),
         members_only: members_only(t),
         endpoint,
-        menu: crate::actions::menu_actions(t),
+        channel_id: channel_id(t, &menu),
+        menu,
     })
 }
 
@@ -293,6 +295,7 @@ fn lockup(l: &Value) -> Option<Item> {
     // The first part of the first row: a search result puts the channel, views and age on one
     // row ("Channel • 3.9K • 1d ago", #46).
     let channel = text(&rows[0]["metadataParts"][0]["text"]).map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && matches!(kind, ItemKind::Video | ItemKind::Live));
+    let menu = crate::actions::menu_actions(l);
     Some(Item {
         kind,
         id,
@@ -305,7 +308,23 @@ fn lockup(l: &Value) -> Option<Item> {
         resume_secs: start_secs(cmd),
         members_only: members_only(l),
         endpoint,
-        menu: crate::actions::menu_actions(l),
+        channel_id: channel_id(l, &menu),
+        menu,
+    })
+}
+
+/// The channel a card's video is by: its menu's "Go to channel", or the link on the channel's name
+/// in its lines (the player's suggestions).
+fn channel_id(card: &Value, menu: &[crate::actions::MenuAction]) -> Option<String> {
+    let in_menu = menu.iter().find_map(|a| match &a.command {
+        crate::actions::MenuCommand::Browse { browse_id, .. } if browse_id.starts_with("UC") => Some(browse_id.clone()),
+        _ => None,
+    });
+    in_menu.or_else(|| {
+        let lines = card["metadata"]["tileMetadataRenderer"]["lines"].as_array()?;
+        let items = lines.iter().filter_map(|l| l["lineRenderer"]["items"].as_array()).flatten();
+        let runs = items.filter_map(|i| i["lineItemRenderer"]["text"]["runs"].as_array()).flatten();
+        runs.filter_map(|r| r["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str()).find(|id| id.starts_with("UC")).map(str::to_string)
     })
 }
 
@@ -467,6 +486,26 @@ fn continuation_token(c: &Value) -> Option<String> {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn a_cards_channel_comes_from_its_menu_or_its_lines() {
+        let go = serde_json::json!({ "showMenuCommand": { "menu": { "menuRenderer": { "items": [
+            { "menuNavigationItemRenderer": { "text": { "simpleText": "Go to channel" }, "navigationEndpoint": { "browseEndpoint": { "browseId": "UCmenu" } } } }
+        ] } } } });
+        let line = serde_json::json!([{ "lineRenderer": { "items": [
+            { "lineItemRenderer": { "text": { "runs": [{ "text": "Name", "navigationEndpoint": { "browseEndpoint": { "browseId": "UCline" } } }] } } }
+        ] } }]);
+        let tile = |press: serde_json::Value, lines: serde_json::Value| {
+            let t = serde_json::json!({ "tileRenderer": {
+                "contentId": "v", "contentType": "TILE_CONTENT_TYPE_VIDEO", "onLongPressCommand": press,
+                "metadata": { "tileMetadataRenderer": { "lines": lines } }
+            } });
+            item(&t).unwrap().channel_id
+        };
+        assert_eq!(tile(go, serde_json::json!([])).as_deref(), Some("UCmenu"));
+        assert_eq!(tile(serde_json::json!({}), line).as_deref(), Some("UCline"));
+        assert_eq!(tile(serde_json::json!({}), serde_json::json!([])), None, "Home's cards name none");
+    }
 
     #[test]
     fn a_web_grid_continues_with_its_continuation_item() {

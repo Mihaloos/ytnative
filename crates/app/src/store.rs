@@ -197,6 +197,17 @@ impl FeedKey {
         }
     }
 
+    /// YouTube picks the videos of this page (recommendations, search results), rather than the
+    /// viewer (subscriptions, history, playlists, a channel's page).
+    pub fn recommends(&self) -> bool {
+        use Section::*;
+        match self {
+            FeedKey::Section(s) => !matches!(s, Subscriptions | Channels | History | Library | Notifications | MyVideos),
+            FeedKey::Search { .. } | FeedKey::Related(_) => true,
+            FeedKey::Browse { .. } | FeedKey::Group(_) | FeedKey::Local(_) => false,
+        }
+    }
+
     pub fn is_queue(&self) -> bool {
         matches!(self, FeedKey::Local(id) if id == QUEUE_ID)
     }
@@ -342,6 +353,19 @@ pub struct Row {
 }
 
 impl Feed {
+    /// Card `i` goes, each row's range kept in step.
+    fn remove_card(&mut self, i: usize) {
+        self.cards.remove(i);
+        for s in self.shelves.iter_mut() {
+            if s.range.start > i {
+                s.range.start -= 1;
+            }
+            if s.range.end > i {
+                s.range.end -= 1;
+            }
+        }
+    }
+
     /// Several titled rows: show as shelves (Home, topics) rather than one grid.
     pub fn has_rows(&self) -> bool {
         self.shelves.len() > 1 && (self.continue_row || self.shelves.iter().filter(|s| !s.title.is_empty()).count() >= 2)
@@ -583,7 +607,7 @@ impl Store {
             let start = fresh.len();
             for it in items {
                 let it = &decorate(it, &self.resume, &self.watched, &mut self.youtube_progress);
-                if !seen.insert(it.id.clone()) || !filter.keep(it) {
+                if !seen.insert(it.id.clone()) || !filter.keep(it) || (!(with_continue && g == 0) && filter.is_ai(it)) {
                     continue;
                 }
                 let elem = match reuse.get(&it.id) {
@@ -663,7 +687,7 @@ impl Store {
         let mut fresh = Vec::new();
         for it in items {
             let it = decorate(&it, &self.resume, &self.watched, &mut self.youtube_progress);
-            if seen.contains(&it.id) || !filter.keep(&it) || fresh.iter().any(|c: &Card| c.item.id == it.id) {
+            if seen.contains(&it.id) || !filter.keep(&it) || filter.is_ai(&it) || fresh.iter().any(|c: &Card| c.item.id == it.id) {
                 continue;
             }
             self.next_elem += 1;
@@ -699,20 +723,32 @@ impl Store {
         f.cards[f.shelves[0].range.clone()].iter().any(|c| c.elem == elem)
     }
 
+    /// Takes the listed AI channels' cards out of a feed already shown (the list came, or the
+    /// channels of its cards were looked up). Returns whether any went.
+    pub fn drop_ai_cards(&mut self, k: &FeedKey) -> bool {
+        let filter = Filter::from(&self.settings, k);
+        let Some(f) = self.feeds.get(k) else { return false };
+        let own = if f.continue_row { f.shelves[0].range.end } else { 0 };
+        let gone: Vec<usize> = (own..f.cards.len()).filter(|i| filter.is_ai(&f.cards[*i].item)).collect();
+        if gone.is_empty() {
+            return false;
+        }
+        crate::log(&format!("aislist: {} videos taken out", gone.len()));
+        let f = self.feeds.get_mut(k).unwrap();
+        for i in gone.into_iter().rev() {
+            f.remove_card(i);
+        }
+        f.shelves.retain(|s| !s.range.is_empty());
+        f.gen += 1;
+        true
+    }
+
     /// Takes the cards that carry menu action `m` out of every feed (the entry it removed),
     /// keeping each row's range in step.
     pub fn remove_cards_with_menu(&mut self, m: &yt_core::actions::MenuAction) {
         for f in self.feeds.values_mut() {
             while let Some(i) = f.cards.iter().position(|c| c.item.menu.contains(m)) {
-                f.cards.remove(i);
-                for s in f.shelves.iter_mut() {
-                    if s.range.start > i {
-                        s.range.start -= 1;
-                    }
-                    if s.range.end > i {
-                        s.range.end -= 1;
-                    }
-                }
+                f.remove_card(i);
                 f.gen += 1;
             }
         }
@@ -1037,6 +1073,8 @@ struct Filter<'a> {
     hide_watched: bool,
     hide_upcoming: bool,
     hide_streams: bool,
+    /// Channels on AiSList are left out: where YouTube picks the videos ([`FeedKey::recommends`]).
+    hide_ai: bool,
     /// A playlist on this TV shows every video the viewer put in it.
     everything: bool,
 }
@@ -1067,8 +1105,15 @@ impl<'a> Filter<'a> {
                 || (watch_later && s.hide_watched_watch_later),
             hide_upcoming: (home && s.hide_upcoming_home) || (subs && s.hide_upcoming_subscriptions) || (channel && s.hide_upcoming_channels),
             hide_streams: subs && s.hide_streams_subscriptions,
+            hide_ai: s.hide_ai_channels && k.recommends(),
             everything: matches!(k, FeedKey::Local(_)),
         }
+    }
+
+    /// The card is a listed AI channel's. (Apart from [`Filter::keep`]: Home's "Continue watching"
+    /// keeps what the viewer started.)
+    fn is_ai(&self, it: &Item) -> bool {
+        self.hide_ai && crate::ai_channels::listed(it)
     }
 
     fn keep(&self, it: &Item) -> bool {
@@ -1358,6 +1403,61 @@ mod tests {
         // Signed out / another account: this TV's record only.
         st.set_continue_history(None);
         assert_eq!(ids(&st, 0), ["both", "tv"]);
+    }
+
+    #[test]
+    fn listed_ai_channels_are_left_out_where_youtube_picks() {
+        crate::ai_channels::test_list();
+        let by = |id: &str, ch: &str| Item { channel_id: Some(ch.into()), ..video(id, None) };
+        let ai = crate::ai_channels::TEST_LISTED;
+        let page = || Page {
+            shelves: vec![
+                Shelf { title: "One".into(), items: vec![by("a", "UChuman"), by("slop", ai), by("b", "UChuman")], ..Default::default() },
+                Shelf { title: "Two".into(), items: vec![by("slop2", ai)], ..Default::default() },
+                Shelf { title: "Three".into(), items: vec![by("c", "UChuman")], ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let shown = |st: &Store, k: &FeedKey| st.cards(k).iter().map(|c| c.item.id.clone()).collect::<Vec<_>>();
+        let home = FeedKey::Section(Section::Home);
+        let mut st = Store::new(Settings::default());
+        st.apply(&home, page(), false);
+        assert_eq!(shown(&st, &home), ["a", "b", "c"]);
+        // What the viewer chose keeps them: subscriptions, a playlist, the channel's page.
+        for k in [FeedKey::Section(Section::Subscriptions), FeedKey::Section(Section::History), FeedKey::browse("VLPL1", None), FeedKey::browse(ai, None)] {
+            st.apply(&k, page(), false);
+            assert_eq!(st.cards(&k).len(), 5, "{k:?}");
+            assert!(!st.drop_ai_cards(&k));
+        }
+        // The list came (or a channel was looked up) after the page: its cards go, a row left
+        // empty with them, and the rows still hold their own cards.
+        st.settings.hide_ai_channels = false;
+        st.apply(&home, page(), false);
+        assert_eq!(st.cards(&home).len(), 5);
+        assert!(!st.drop_ai_cards(&home));
+        st.settings.hide_ai_channels = true;
+        assert!(st.drop_ai_cards(&home));
+        let rows: Vec<_> = st.feed(&home).unwrap().shelves.iter().map(|r| (r.title.clone(), r.range.clone())).collect();
+        assert_eq!(rows, [("One".to_string(), 0..2), ("Three".to_string(), 2..3)]);
+        assert!(!st.drop_ai_cards(&home));
+        // More of a row.
+        st.feeds.get_mut(&home).unwrap().shelves[0].continuation = Some("t".into());
+        assert_eq!(st.apply_shelf(&home, 0, "t", vec![by("slop3", ai), by("d", "UChuman")], None), 2..3);
+        assert_eq!(shown(&st, &home), ["a", "b", "d", "c"]);
+    }
+
+    #[test]
+    fn continue_watching_keeps_a_listed_channels_video() {
+        crate::ai_channels::test_list();
+        let mut st = Store::new(Settings { continue_watching_home: true, ..Default::default() });
+        let mine = Item { channel_id: Some(crate::ai_channels::TEST_LISTED.into()), ..video("mine", Some(10)) };
+        st.set_continue_history(Some(vec![mine]));
+        let home = FeedKey::Section(Section::Home);
+        st.apply(&home, home_page(), false);
+        assert_eq!(ids(&st, 0), ["mine"]);
+        assert!(!st.drop_ai_cards(&home));
+        st.refresh_continue_row();
+        assert_eq!(ids(&st, 0), ["mine"]);
     }
 
     #[test]

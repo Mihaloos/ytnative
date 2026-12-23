@@ -3,6 +3,7 @@
 //! Boot and frame loop follow plx-native's `app/boot.rs` + `app/run.rs` (GPL-3.0-or-later):
 //! SDL + GLES2 window, transparent UI plane over the video plane, the plx_ui dispatcher.
 
+mod ai_channels;
 mod audio_only;
 mod ambient;
 mod crashtrace; // fatal-signal tracer -> /tmp/ytnative/crash.log (see `cargo xtask crash`)

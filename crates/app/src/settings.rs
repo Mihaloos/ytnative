@@ -519,6 +519,8 @@ pub struct Settings {
     pub hide_mixes: bool,
     /// Members-only videos hidden in every list (YouTube's "Members only" badge).
     pub hide_members_only: bool,
+    /// Channels on AiSList stay out of what YouTube recommends (`crate::ai_channels`).
+    pub hide_ai_channels: bool,
     pub blocked_channels: Vec<String>,
     /// "auto" (YouTube's account setting decides), "on" or "off" (no history pings, no resume
     /// positions saved).
@@ -567,6 +569,8 @@ pub struct Settings {
     pub lounge_no_history: bool,
     /// True black background (OLED).
     pub black_background: bool,
+    /// The background's colour (`ui::BACKGROUNDS`) while it is not black.
+    pub background: String,
     /// Title and channel under every thumbnail (SmartTube style).
     pub titles_under: bool,
     /// Screen size in percent (90..=100): shrinks the UI for TVs that overscan.
@@ -728,6 +732,7 @@ impl Default for Settings {
             hide_streams_subscriptions: false,
             hide_mixes: false,
             hide_members_only: false,
+            hide_ai_channels: true,
             blocked_channels: Vec::new(),
             watch_history: "auto".into(),
             search_history: true,
@@ -756,6 +761,7 @@ impl Default for Settings {
             lounge_close_on_disconnect: false,
             lounge_no_history: false,
             black_background: false,
+            background: "dark gray".into(),
             titles_under: true,
             ui_scale: 100,
             card_menu: crate::screens::menu::CARD_ITEMS.iter().map(|(k, _)| k.to_string()).collect(),
@@ -788,6 +794,19 @@ impl Default for Settings {
 
 /// What the card row ytnative publishes to the TV's home shows.
 impl Settings {
+    /// The background as its option names it (`ui::BACKGROUNDS`): black is a setting of its own,
+    /// as it was the only choice once.
+    pub fn background_name(&self) -> &str {
+        if self.black_background { "black" } else { &self.background }
+    }
+
+    pub fn set_background_name(&mut self, name: &str) {
+        self.black_background = name == "black";
+        if !self.black_background {
+            self.background = name.to_string();
+        }
+    }
+
     /// A source that names a channel: (browse id, params, title).
     pub fn channel_source(source: &str) -> Option<(String, Option<String>, String)> {
         let rest = source.strip_prefix("channel|")?;
@@ -1167,5 +1186,26 @@ mod tests {
         assert_eq!(s.pinned.len(), 4);
         s.unpin("VLPLmine");
         assert!(s.pinned_accounts.iter().all(|(id, _)| id != "VLPLmine"));
+    }
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::Settings;
+
+    #[test]
+    fn a_black_background_from_before_stays_black() {
+        let mut s = Settings { black_background: true, ..Default::default() };
+        assert_eq!(s.background_name(), "black");
+        s.set_background_name("green");
+        assert_eq!((s.background_name(), s.black_background), ("green", false));
+        s.set_background_name("black");
+        assert!(s.black_background);
+        assert_eq!(Settings::default().background_name(), crate::ui::BACKGROUNDS[0].0);
+        // Every name on offer has a colour to show, none too bright to draw or to read white on.
+        for (name, c) in crate::ui::BACKGROUNDS {
+            assert!(crate::ui::background_named(name).unwrap().iter().all(|v| *v <= 1.0));
+            assert!(0.2126 * c.0 + 0.7152 * c.1 + 0.0722 * c.2 < 0.12, "{name}");
+        }
     }
 }

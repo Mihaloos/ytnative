@@ -150,6 +150,10 @@ Everything SmartTube users expect, rebuilt for webOS:
 - Subtitles per channel, thumbnail picture, content country, channels sorting.
 - Content filters per section (Shorts, watched, upcoming, streams), blocked channels, watch and
   search history switches.
+- **AI channels hidden** (on by default): channels on the community's
+  [AiSList](https://github.com/Override92/AiSList) stay out of Home, the topics, search results,
+  suggestions and autoplay; your subscriptions, playlists and history show everything.
+- Accent and background colours (true black for OLED among them).
 
 **Extras**
 - **SponsorBlock** (per-category skip / ask / off, segment markers on the seek bar),
@@ -227,6 +231,8 @@ GitHub release and the Homebrew Channel repository. See [docs/release.md](docs/r
   vendored UI core and much of the webOS integration (GPL-3.0).
 - [SponsorBlock](https://sponsor.ajay.app), [DeArrow](https://dearrow.ajay.app) and
   [Return YouTube Dislike](https://returnyoutubedislike.com) for their public APIs.
+- [AiSList](https://github.com/Override92/AiSList) by Override92 and contributors (CC BY-NC 4.0):
+  the list of AI channels, downloaded by the app and not part of it.
 - [QuickJS-ng](https://github.com/quickjs-ng/quickjs) (MIT, `vendor/quickjs`) running
   [yt-dlp's ejs](https://github.com/yt-dlp/ejs) challenge solver (Unlicense, with meriyah (ISC)
   and astring (MIT) bundled; `vendor/ejs`): the stream URLs of signed-in playback.
