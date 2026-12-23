@@ -295,7 +295,8 @@ fn probe_jail() {
 ///
 /// # The two mechanisms, in the order they are tried
 ///
-/// 1. **SAM.** `luna://com.webos.applicationManager/launch` with the launcher's id. Same service
+/// 1. **SAM.** `launchDefaultApp` for the `home` category, so a launcher that replaces LG's opens;
+///    where that is refused, `luna://com.webos.applicationManager/launch` with LG's id. Same service
 ///    and method this repo already drives against this television from the Makefile and
 ///    `tools/tv-session.sh` (`launch`, `closeByAppId`), so the bus, the method and the payload
 ///    shape are device-proven; only the id is new. **Device-verified 2026-09-04 (webOS 4.10.2):**
@@ -501,9 +502,21 @@ pub fn sound_output() -> crate::tv::sound::Reply {
 
 #[cfg(all(not(feature = "hostsim"), not(any(test, feature = "test-support"))))]
 fn launch_home() -> bool {
-    let payload = format!("{{\"id\":\"{HOME_APP_ID}\"}}");
+    // The TV's default home app first: a launcher the viewer installed (Home+, or one chosen in
+    // Home Chooser) stands there in place of LG's, and naming LG's id would open LG's all the same.
+    // Only an answered refusal (no such method, or no default set) goes on to LG's own id: after a
+    // timeout the first request may still be carried out, and a second would open LG's over it.
+    match ask_home("launchDefaultApp", r#"{"category":"home"}"#) {
+        Some(false) => ask_home("launch", &format!("{{\"id\":\"{HOME_APP_ID}\"}}")) == Some(true),
+        answer => answer == Some(true),
+    }
+}
+
+/// One request to the application manager: whether it was accepted, `None` without an answer.
+#[cfg(all(not(feature = "hostsim"), not(any(test, feature = "test-support"))))]
+fn ask_home(method: &str, payload: &str) -> Option<bool> {
     let started = std::time::Instant::now();
-    let outcome = ls2::call_once("luna://com.webos.applicationManager/launch", &payload);
+    let outcome = ls2::call_once(&format!("luna://com.webos.applicationManager/{method}"), payload);
     let ms = started.elapsed().as_millis();
     match outcome {
         // The whole reply, not a parse: it is one short platform-authored line, it names the
@@ -514,8 +527,8 @@ fn launch_home() -> bool {
             let ok =
                 reply.contains("\"returnValue\":true") || reply.contains("\"returnValue\": true");
             let verdict = if ok { "accepted" } else { "rejected" };
-            plx_base::eventlog::log(&format!("gohome: SAM {verdict} in {ms}ms → {reply}"));
-            ok
+            plx_base::eventlog::log(&format!("gohome: SAM {verdict} {method} in {ms}ms → {reply}"));
+            Some(ok)
         }
         // **Four different failures used to arrive as one sentence**, which is exactly the kind of
         // log that wastes a device session: "SAM did not answer" read the same whether the bus
@@ -523,7 +536,7 @@ fn launch_home() -> bool {
         // time out. They are three different bugs and only one of them is about SAM.
         Err(ls2::Fail::Setup { stage, detail, .. }) if detail.is_empty() => {
             plx_base::eventlog::log(&format!("gohome: LS2 setup failed stage={stage} after {ms}ms"));
-            false
+            None
         }
         // The hub's own words, when it gave any. The register refusal that shipped with this
         // branch (`Can not find service "" permissions`) was legible ONLY in ls-hubd's log,
@@ -532,11 +545,11 @@ fn launch_home() -> bool {
             plx_base::eventlog::log(&format!(
                 "gohome: LS2 setup failed stage={stage} after {ms}ms — {detail}"
             ));
-            false
+            None
         }
         Err(ls2::Fail::Timeout) => {
-            plx_base::eventlog::log(&format!("gohome: SAM timed out in {ms}ms"));
-            false
+            plx_base::eventlog::log(&format!("gohome: SAM timed out on {method} in {ms}ms"));
+            None
         }
     }
 }

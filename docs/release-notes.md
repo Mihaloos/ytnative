@@ -3,3 +3,4 @@
 - New: optional Quality and Video zoom buttons among the player's controls; both are off until you switch them on in Settings > Playback. Thanks @Sath8896 for the suggestion (#83)
 - New: Settings > Subtitles > "Hold OK on the player's Subtitles button for the languages" (off by default): a short press then switches subtitles on or off, and holding OK opens the list of languages. Thanks @Sath8896 for the suggestion (#83)
 - Changed: the remote's Play, Pause and Play/Pause buttons all do the same: they play a paused or ended video and pause a playing one, and on a video's card they start it
+- Fixed: leaving the app with Back opened LG's home screen even when another launcher, such as Home+, is set as the TV's home screen; it now opens that launcher
