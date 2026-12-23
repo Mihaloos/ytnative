@@ -20,8 +20,14 @@ const EVERY_SECS: u64 = 24 * 3600;
 const LOOK_EVERY_MS: u32 = 60 * 60_000;
 /// After the first look at a start: the first screen loads before a newer list does.
 const FIRST_DOWNLOAD_MS: u32 = 20_000;
-/// After a download that failed.
+/// After a download that failed; twice as long after each further one, up to 32 times this (over
+/// five hours), so that a GitHub that limits us is left alone.
 const RETRY_MS: u32 = 10 * 60_000;
+
+fn retry_ms(failures: u32) -> u32 {
+    RETRY_MS << failures.saturating_sub(1).min(5)
+}
+
 /// Videos remembered at most.
 const VIDEOS_MAX: usize = 4000;
 
@@ -47,6 +53,8 @@ static REV: AtomicU32 = AtomicU32::new(0);
 static BUSY: AtomicBool = AtomicBool::new(false);
 static LOADED: AtomicBool = AtomicBool::new(false);
 static FAILED: AtomicBool = AtomicBool::new(false);
+/// Downloads failed in a row.
+static FAILURES: AtomicU32 = AtomicU32::new(0);
 /// Frame clock (ms) of the next look at the stamp.
 static NEXT_AT: AtomicU32 = AtomicU32::new(0);
 
@@ -189,7 +197,7 @@ pub fn tick(now_ms: u32) {
         return;
     }
     if FAILED.swap(false, Ordering::Relaxed) {
-        NEXT_AT.store(now_ms.wrapping_add(RETRY_MS), Ordering::Relaxed);
+        NEXT_AT.store(now_ms.wrapping_add(retry_ms(FAILURES.load(Ordering::Relaxed))), Ordering::Relaxed);
     }
     let first = !LOADED.load(Ordering::Relaxed);
     if !first && now_ms.wrapping_sub(NEXT_AT.load(Ordering::Relaxed)) >= 0x8000_0000 {
@@ -224,6 +232,7 @@ fn refresh() {
     }
     match yt_core::ext::aislist::fetch(&crate::player::ext().http, had.as_ref().map_or(0, |l| l.channels())) {
         Ok(l) => {
+            FAILURES.store(0, Ordering::SeqCst);
             crate::log(&format!("aislist: downloaded, {} channels", l.channels()));
             if had.as_deref() != Some(&l) {
                 if let Err(e) = std::fs::write(yt_core::paths::data_file(FILE), l.pack()) {
@@ -235,6 +244,7 @@ fn refresh() {
         }
         Err(e) => {
             crate::log(&format!("aislist: not downloaded: {e:#}"));
+            FAILURES.fetch_add(1, Ordering::SeqCst);
             FAILED.store(true, Ordering::SeqCst);
         }
     }
@@ -338,6 +348,12 @@ mod tests {
         assert!(!paused(Some(now), now + REFUSED_PAUSE));
         assert!(too_many("https://www.youtube.com/oembed: HTTP 429 Too Many Requests"));
         assert!(!too_many("https://www.youtube.com/oembed: HTTP 500 Internal Server Error") && !too_many("operation timed out"));
+    }
+
+    #[test]
+    fn a_failing_download_is_tried_ever_less_often() {
+        let min = |n| retry_ms(n) / 60_000;
+        assert_eq!([min(1), min(2), min(3), min(6), min(7), min(1000)], [10, 20, 40, 320, 320, 320]);
     }
 
     #[test]
