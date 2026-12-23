@@ -25,6 +25,20 @@ const RETRY_MS: u32 = 10 * 60_000;
 /// Videos remembered at most.
 const VIDEOS_MAX: usize = 4000;
 
+/// YouTube refusing look-ups (too many): none is made for this long.
+const REFUSED_PAUSE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+/// When YouTube last did that.
+static REFUSED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+fn paused(refused: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    refused.is_some_and(|t| now.duration_since(t) < REFUSED_PAUSE)
+}
+
+/// "Too many requests" (a video's own refusal, or a lost connection, is no reason to stop).
+fn too_many(error: &str) -> bool {
+    error.contains("HTTP 429")
+}
+
 static LIST: RwLock<Option<Arc<AiList>>> = RwLock::new(None);
 /// Videos whose cards name no channel id: whether their channel is on the list.
 static VIDEOS: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
@@ -81,7 +95,15 @@ pub fn needs_lookup(it: &Item) -> bool {
 /// look-up keeps the video (and is asked again with the next page that has it).
 pub fn look_up(video_id: &str) -> bool {
     let (Some(list), rev) = (list(), rev()) else { return false };
-    let on = match crate::player::ext().channel_url(video_id) {
+    if paused(*REFUSED.lock().unwrap(), std::time::Instant::now()) {
+        return false;
+    }
+    let answer = crate::player::ext().channel_url(video_id);
+    if answer.as_ref().is_err_and(|e| too_many(&format!("{e:#}"))) {
+        *REFUSED.lock().unwrap() = Some(std::time::Instant::now());
+        crate::log("aislist: YouTube refuses the look-ups, paused");
+    }
+    let on = match answer {
         Ok(url) => url.is_some_and(|u| list.contains(&u)),
         Err(_) => return false,
     };
@@ -294,6 +316,16 @@ mod tests {
         assert!(!needs_lookup(&Item { kind: ItemKind::Playlist, ..video("x", None) }));
         assert!(listed(&video("x", Some(TEST_LISTED))));
         assert!(!listed(&Item { kind: ItemKind::Channel, ..video("x", Some(TEST_LISTED)) }), "a channel found by name can be opened");
+    }
+
+    #[test]
+    fn look_ups_pause_when_youtube_refuses_them() {
+        let now = std::time::Instant::now();
+        assert!(!paused(None, now));
+        assert!(paused(Some(now), now + REFUSED_PAUSE / 2));
+        assert!(!paused(Some(now), now + REFUSED_PAUSE));
+        assert!(too_many("https://www.youtube.com/oembed: HTTP 429 Too Many Requests"));
+        assert!(!too_many("https://www.youtube.com/oembed: HTTP 500 Internal Server Error") && !too_many("operation timed out"));
     }
 
     #[test]
