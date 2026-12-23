@@ -34,7 +34,25 @@ fn tables() -> &'static HashMap<&'static str, Map> {
     })
 }
 
+#[cfg(not(test))]
 static CURRENT: AtomicPtr<Map> = AtomicPtr::new(std::ptr::null_mut());
+/// Tests run side by side: each has a language of its own, so that the one that goes through the
+/// languages does not change the words another one checks.
+#[cfg(test)]
+static CURRENT: PerThread = PerThread;
+#[cfg(test)]
+struct PerThread;
+#[cfg(test)]
+thread_local!(static MAP: AtomicPtr<Map> = const { AtomicPtr::new(std::ptr::null_mut()) });
+#[cfg(test)]
+impl PerThread {
+    fn load(&self, o: Ordering) -> *mut Map {
+        MAP.with(|m| m.load(o))
+    }
+    fn store(&self, p: *mut Map, o: Ordering) {
+        MAP.with(|m| m.store(p, o))
+    }
+}
 
 /// `pref` is the setting ("system", "en", "hu", ...); `system` is the TV's locale (e.g. "hu-HU").
 pub fn set_language(pref: &str, system: &str) {
