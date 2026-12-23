@@ -1,0 +1,1 @@
+- Fixed: on 2019 LG TVs whose videos need a repair through Homebrew Channel (UM7100, UM7600 and similar), a repair that fails now says why on the screen; rooted TVs were only told to install the app again. Thanks @Sanya-zmx for the report (#84)

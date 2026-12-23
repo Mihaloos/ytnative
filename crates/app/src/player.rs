@@ -485,7 +485,7 @@ impl Player {
         // 2019 Realtek TVs whose jail lacks /dev/rtkmem: the video path would abort the app.
         #[cfg(not(windows))]
         if let Some(why) = crate::jail::blocks_video() {
-            self.fail(why);
+            self.fail(&why);
             return;
         }
         let window_id = match sdl_sym::<CreateFn>("SDL_webOSCreateExportedWindow") {

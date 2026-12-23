@@ -38,6 +38,9 @@ static STATE: AtomicU8 = AtomicU8::new(UNKNOWN);
 /// done yet).
 static HAD_LG_CONF: AtomicU8 = AtomicU8::new(0);
 
+/// Why the root repair failed last, as the viewer is told (empty: not tried, or no Homebrew Channel).
+static ROOT_SAID: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
 /// Boot: is this an affected TV without the device?
 pub fn probe() {
     let name = std::fs::read_to_string("/etc/prefs/properties/machineName").map(|s| s.trim().to_string()).unwrap_or_default();
@@ -66,8 +69,26 @@ fn readable() -> bool {
 }
 
 /// Before a video: `None` when it may play; otherwise why not, with the fix started in the
-/// background the first time.
-pub fn blocks_video() -> Option<&'static str> {
+/// background the first time. A rooted TV whose repair failed is told why: reinstalling, which the
+/// texts for the other TVs advise, does not help there (#84).
+pub fn blocks_video() -> Option<String> {
+    let text = crate::i18n::tr(blocked()?);
+    let root = ROOT_SAID.lock().unwrap();
+    Some(if root.is_empty() { text.to_string() } else { format!("{text}\n{root}") })
+}
+
+fn root_said(r: &Result<(), Failure>) -> String {
+    match r {
+        Ok(()) | Err(Failure::NoHomebrewChannel) => String::new(),
+        Err(Failure::NotRoot) => crate::i18n::tr(NOT_ROOT_TEXT).to_string(),
+        Err(Failure::Unsupported) => "Homebrew Channel: unknown install folder".to_string(),
+        // Not in words the player takes for network trouble (`net::classify`).
+        Err(Failure::Failed(why)) if why == "<timeout>" => "Homebrew Channel: no answer".to_string(),
+        Err(Failure::Failed(why)) => format!("Homebrew Channel: {}", why.chars().take(120).collect::<String>()),
+    }
+}
+
+fn blocked() -> Option<&'static str> {
     match STATE.load(Ordering::SeqCst) {
         MISSING | UNPLUG | NO_FIX if readable() => {
             STATE.store(FINE, Ordering::SeqCst);
@@ -98,6 +119,8 @@ pub fn blocks_video() -> Option<&'static str> {
     }
 }
 
+const NOT_ROOT_TEXT: &str = "Homebrew Channel answered without root. If this TV is rooted, look at \"Root status\" in Homebrew Channel's settings: if it is not \"ok\", restart the TV.";
+
 const UNPLUG_TEXT: &str = "One more step so videos can play on this TV: ytnative installed LG's own sandbox settings for \
     Developer Mode apps, which add the device video needs (/dev/rtkmem). They take effect after a full restart: turn the TV off, \
     unplug it for 15 seconds, plug it back in and turn it on. If videos still do not play, delete ytnative and install it again \
@@ -116,6 +139,7 @@ const NO_FIX_TEXT: &str = "Videos cannot play on this TV yet: its sandbox lacks 
 fn fix() -> u8 {
     let r = repair();
     crate::log(&format!("devjail: root repair -> {r:?}"));
+    *ROOT_SAID.lock().unwrap() = root_said(&r);
     match r {
         Ok(()) => FINE,
         Err(_) if has_lg_conf(Path::new(LG_CONF_DIR)) => UNPLUG,
@@ -246,6 +270,16 @@ fn write_lg_conf(dir: &Path, conf: &[u8], sig: &[u8]) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_root_repair_says_why() {
+        assert_eq!(root_said(&Err(Failure::NotRoot)), NOT_ROOT_TEXT);
+        let late = root_said(&outcome("<timeout>"));
+        assert!(late == "Homebrew Channel: no answer" && crate::net::classify(&format!("{UNPLUG_AGAIN_TEXT}\n{late}")).is_none());
+        assert_eq!(root_said(&Err(Failure::Failed("x".into()))), "Homebrew Channel: x");
+        // No root to speak of, or repaired: nothing to add.
+        assert!(root_said(&Err(Failure::NoHomebrewChannel)).is_empty() && root_said(&Ok(())).is_empty());
+    }
 
     #[test]
     fn only_this_apps_install_is_repaired() {

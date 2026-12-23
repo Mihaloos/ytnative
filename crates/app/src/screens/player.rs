@@ -1571,8 +1571,9 @@ impl Screen<YtHost> for PlayerScreen {
                     Some(n) => format!("{}. {}", crate::i18n::tr(n.title()), crate::i18n::tr(n.advice())),
                     None => refusal_text(&msg, cx.views.store.signed_in).map_or_else(|| crate::i18n::tr_parts(&msg), |t| crate::i18n::tr(t).to_string()),
                 };
-                for (i, line) in ui::wrap_lines(f.measure, &msg, 1300.0, 28, false, 9).iter().enumerate() {
-                    ui::text_raw(p, line, 960.0, 510.0 + i as f32 * 42.0, 28, ui::DIM, ui::ALIGN_CENTER, false);
+                let lines = msg.lines().flat_map(|l| ui::wrap_lines(f.measure, l, 1300.0, 28, false, 9));
+                for (i, line) in lines.take(11).enumerate() {
+                    ui::text_raw(p, &line, 960.0, 510.0 + i as f32 * 42.0, 28, ui::DIM, ui::ALIGN_CENTER, false);
                 }
             }
         }
