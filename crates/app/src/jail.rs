@@ -172,13 +172,39 @@ fn repair() -> Result<(), Failure> {
     #[cfg(windows)]
     let gid = 0;
     let cmd = command(&dir, id, gid).ok_or(Failure::Unsupported)?;
-    let luna = crate::ls2::Luna::wide(id).map_err(Failure::Failed)?;
-    let reply = luna.call("luna://org.webosbrew.hbchannel.service/exec", &serde_json::json!({ "command": cmd }).to_string());
-    match outcome(&reply) {
+    use crate::ls2::Luna;
+    let payload = serde_json::json!({ "command": cmd }).to_string();
+    let exec = |luna: &Luna| outcome(&luna.call("luna://org.webosbrew.hbchannel.service/exec", &payload));
+    let r = first_let_through(&[
+        ("wide", &|| Luna::wide(id).map(exec)),
+        ("anonymous", &|| Luna::anonymous().map(exec)),
+        ("app", &|| Luna::sdl_app().map(exec)),
+    ]);
+    match r {
         Ok(()) if readable() => Ok(()),
         Ok(()) => Err(Failure::Failed("repaired, but /dev/rtkmem is still not readable".into())),
         e => e,
     }
+}
+
+/// Homebrew Channel's (or the bus's) answer to the repair, or why there is no such connection.
+type Answer = Result<Result<(), Failure>, String>;
+
+/// The answer of the first bus connection the TV lets through to Homebrew Channel. Some TVs refuse
+/// the usual one ("Not permitted to send to org.webosbrew.hbchannel.service", webOS 4.10: #84): the
+/// command has not run then, and goes over the next. All refused: the first one's refusal.
+fn first_let_through(ways: &[(&str, &dyn Fn() -> Answer)]) -> Result<(), Failure> {
+    let mut first = None;
+    for (name, call) in ways {
+        let r = match call() {
+            Ok(Err(Failure::Failed(why))) if crate::update::refused(&why) => why,
+            Err(no_bus) => no_bus,
+            Ok(answer) => return answer,
+        };
+        crate::log(&format!("devjail: no way to Homebrew Channel on the {name} connection: {r}"));
+        first.get_or_insert(r);
+    }
+    Err(Failure::Failed(first.unwrap_or_default()))
 }
 
 /// The root shell command, for this app's own install only (both interpolated strings checked).
@@ -279,6 +305,26 @@ mod tests {
         assert_eq!(root_said(&Err(Failure::Failed("x".into()))), "Homebrew Channel: x");
         // No root to speak of, or repaired: nothing to add.
         assert!(root_said(&Err(Failure::NoHomebrewChannel)).is_empty() && root_said(&Ok(())).is_empty());
+    }
+
+    #[test]
+    fn a_refused_connection_leaves_the_repair_to_the_next() {
+        let refused = || -> Answer { Ok(outcome(r#"{"returnValue":false,"errorText":"Not permitted to send to org.webosbrew.hbchannel.service."}"#)) };
+        let try_all = |answers: [fn() -> Answer; 2]| {
+            let asked = std::cell::Cell::new(0);
+            let ask = |f: &dyn Fn() -> Answer| {
+                asked.set(asked.get() + 1);
+                f()
+            };
+            let r = first_let_through(&[("a", &|| ask(&refused)), ("b", &|| ask(&answers[0])), ("c", &|| ask(&answers[1]))]);
+            (r, asked.get())
+        };
+        assert!(matches!(try_all([|| Ok(Ok(())), || Ok(Err(Failure::NotRoot))]), (Ok(()), 2)));
+        // No such connection on this TV: the next. An answer of Homebrew Channel's own ends it.
+        assert!(matches!(try_all([|| Err("no HLunaServiceBridge".into()), || Ok(Err(Failure::NotRoot))]), (Err(Failure::NotRoot), 3)));
+        assert!(matches!(try_all([|| Ok(outcome("<timeout>")), || Ok(Ok(()))]), (Err(Failure::Failed(_)), 2)));
+        let (r, n) = try_all([|| Err("x".into()), || Err("y".into())]);
+        assert!(n == 3 && matches!(r, Err(Failure::Failed(w)) if w.starts_with("Not permitted")));
     }
 
     #[test]

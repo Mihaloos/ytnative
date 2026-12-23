@@ -207,7 +207,7 @@ pub fn install() {
 
 /// The bus refused this client the call (rather than the service failing it).
 #[cfg_attr(windows, allow(dead_code))]
-fn refused(text: &str) -> bool {
+pub(crate) fn refused(text: &str) -> bool {
     let t = text.to_lowercase();
     t.contains("not permitted") || t.contains("denied")
 }

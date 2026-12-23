@@ -264,9 +264,29 @@ pub fn suggestions(http: &reqwest::blocking::Client, prefix: &str) -> Result<Vec
 
 /// Subscriptions newest first, as SmartTube shows them: the page's "Most relevant" shelf
 /// (2026-11, YouTube's pick in its own order, titled in the account's language) is left out. The
-/// newest videos come in untitled rows, the Shorts in a titled shelf of Shorts, both kept.
+/// newest videos come in untitled rows, the Shorts in a titled shelf of Shorts, both kept. Streams
+/// live now in the page come first (#86): in YouTube's order they may be only in the shelf left
+/// out, or as far down as their start (SmartTube moves them up too).
 fn drop_most_relevant(page: &mut Page) {
-    page.shelves.retain(|s| s.title.is_empty() || s.items.iter().all(|i| i.kind == crate::model::ItemKind::Short));
+    use crate::model::{Item, ItemKind, Shelf};
+    let mut live: Vec<Item> = Vec::new();
+    for s in &mut page.shelves {
+        s.items.retain(|i| {
+            let is_live = i.kind == ItemKind::Live;
+            if is_live && !live.iter().any(|l| l.id == i.id) {
+                live.push(i.clone());
+            }
+            !is_live
+        });
+    }
+    page.shelves.retain(|s| s.title.is_empty() || (!s.items.is_empty() && s.items.iter().all(|i| i.kind == ItemKind::Short)));
+    if live.is_empty() {
+        return;
+    }
+    match page.shelves.iter_mut().find(|s| s.title.is_empty()) {
+        Some(s) => drop(s.items.splice(0..0, live)),
+        None => page.shelves.insert(0, Shelf { items: live, ..Default::default() }),
+    }
 }
 
 #[cfg(test)]
@@ -281,5 +301,20 @@ mod subscriptions_tests {
         drop_most_relevant(&mut p);
         let left: Vec<&str> = p.shelves.iter().map(|s| s.title.as_str()).collect();
         assert_eq!(left, ["", "Shorts"]);
+    }
+
+    /// A live stream of "Most relevant" is not lost with it, and comes first, once.
+    #[test]
+    fn live_streams_come_first_in_subscriptions() {
+        let item = |id: &str, kind: ItemKind| Item { kind, id: id.into(), ..Default::default() };
+        let shelf = |title: &str, items: Vec<Item>| Shelf { title: title.into(), items, ..Default::default() };
+        let relevant = shelf("Most relevant", vec![item("v1", ItemKind::Video), item("l1", ItemKind::Live), item("l2", ItemKind::Live)]);
+        let ids = |p: &Page| p.shelves.iter().map(|s| s.items.iter().map(|i| i.id.clone()).collect::<Vec<_>>().join(",")).collect::<Vec<_>>();
+        let mut p = Page { shelves: vec![relevant.clone(), shelf("", vec![item("v2", ItemKind::Video), item("l2", ItemKind::Live)]), shelf("Shorts", vec![item("s", ItemKind::Short)])], ..Default::default() };
+        drop_most_relevant(&mut p);
+        assert_eq!(ids(&p), ["l1,l2,v2", "s"]);
+        let mut p = Page { shelves: vec![relevant], ..Default::default() };
+        drop_most_relevant(&mut p);
+        assert_eq!(ids(&p), ["l1,l2"]);
     }
 }

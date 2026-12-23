@@ -13,6 +13,14 @@ impl Luna {
         Err("no LS2 bus in the simulator".into())
     }
 
+    pub fn anonymous() -> Result<&'static Luna, String> {
+        Err("no LS2 bus in the simulator".into())
+    }
+
+    pub fn sdl_app() -> Result<&'static Luna, String> {
+        Err("no LS2 bus in the simulator".into())
+    }
+
     pub fn call(&self, _uri: &str, _payload: &str) -> String {
         "<no LS2 bus in the simulator>".into()
     }

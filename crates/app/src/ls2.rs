@@ -130,6 +130,19 @@ impl Luna {
         Ok(l)
     }
 
+    /// A connection without a name, as PlxNative's: webOS 4.10 accepts it where the role made for
+    /// the app has no "com.webos.chromium.media.*" for [`Luna::wide`] (#84).
+    pub fn anonymous() -> Result<&'static Luna, String> {
+        static LOCK: std::sync::Mutex<Option<&'static Luna>> = std::sync::Mutex::new(None);
+        let mut g = LOCK.lock().unwrap();
+        if let Some(l) = *g {
+            return Ok(l);
+        }
+        let l = Self::connect(&[String::new()])?;
+        *g = Some(l);
+        Ok(l)
+    }
+
     /// SDL's own connection, registered under the bare app id (libhelpers' `HLunaServiceBridge`,
     /// the way LG's SDL keeps it; borrowed as the Cobalt port's microphone code does). Some services
     /// match the caller to the app in front by that id (voiceconductor). Calls on it run on its
@@ -204,7 +217,7 @@ impl Luna {
         rx.recv().expect("bus task dropped")
     }
 
-    /// Registers on the bus under the first name the hub accepts.
+    /// Registers on the bus under the first name the hub accepts (an empty one: without a name).
     fn connect(names: &[String]) -> Result<&'static Luna, String> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _g = LOCK.lock().unwrap();
@@ -229,8 +242,9 @@ impl Luna {
                 let mut err: LSError = std::mem::zeroed();
                 (api.error_init)(&mut err);
                 let cname = CString::new(name.clone()).unwrap();
-                if (api.register)(cname.as_ptr(), &mut handle, &mut err) {
-                    crate::log(&format!("LSRegister ok as {name}"));
+                let name_ptr = if name.is_empty() { std::ptr::null() } else { cname.as_ptr() };
+                if (api.register)(name_ptr, &mut handle, &mut err) {
+                    crate::log(&format!("LSRegister ok as {}", if name.is_empty() { "(no name)" } else { name }));
                     break;
                 }
                 last_err = if err.message.is_null() { "?".into() } else { CStr::from_ptr(err.message).to_string_lossy().into_owned() };
