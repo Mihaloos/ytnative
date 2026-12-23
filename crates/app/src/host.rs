@@ -62,6 +62,9 @@ pub enum YtArg {
     PinnedMenu(String),
     /// "Share": a YouTube address as a QR code (url, title).
     Share(String, String),
+    /// "Report as AI channel": AiSList's form for the video's channel as a QR code (video id,
+    /// title, the channel id when known).
+    ReportAi(String, String, Option<String>),
     /// Player options panel.
     PlayerMenu,
     /// The list of playback speeds (the player's speed button, as in SmartTube).
@@ -146,6 +149,7 @@ impl ScreenArg for YtArg {
             YtArg::GroupMenu(_) => 41,
             YtArg::PinnedMenu(_) => 46,
             YtArg::Share(..) => 37,
+            YtArg::ReportAi(..) => 48,
             YtArg::UpdatePrompt => 20,
             YtArg::WhatsNew => 45,
             YtArg::ProblemReport => 33,
@@ -458,6 +462,7 @@ impl Mounter<YtHost> for Mount {
             YtArg::SearchFilters(q) => Box::new(screens::menu::MenuScreen::filters(entry, q.clone())),
             YtArg::ProblemReport => Box::new(screens::report::ReportScreen::new(entry)),
             YtArg::Share(url, title) => Box::new(screens::share::ShareScreen::new(entry, url.clone(), title.clone())),
+            YtArg::ReportAi(v, title, channel) => Box::new(screens::share::ShareScreen::report_ai(entry, v.clone(), title.clone(), channel.clone())),
             YtArg::LiveChat => Box::new(screens::live_chat::LiveChatScreen::new(entry)),
         }
     }

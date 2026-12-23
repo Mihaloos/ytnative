@@ -67,6 +67,20 @@ fn key(entry: &str) -> Option<u64> {
     Some(hash(&format!("@{}", percent_decoded(handle).to_lowercase())))
 }
 
+/// AiSList's form for a new channel on GitHub, with `channel` (an @handle's or a channel id's
+/// address) and the video that shows it filled in. Their robot reads the @handle and the video's
+/// address out of it (`submit-channel.yml`); why, and how sure, is the reporter's to say. The
+/// template puts the form's label on, which a link cannot do for a stranger. Kept short: a phone
+/// reads it off a TV as a QR code.
+pub fn report_url(channel: &str, video_id: &str) -> String {
+    let last = percent_decoded(channel.trim().trim_end_matches('/').rsplit('/').next().unwrap_or_default());
+    let page = if is_channel_id(&last) { format!("https://youtube.com/channel/{last}") } else { format!("https://youtube.com/{last}") };
+    let title = format!("Add {last} to Blocklist");
+    let body = format!("Channel: {page}\nEvidence: https://youtu.be/{video_id}\nConfidence (high/medium): \nReason: ");
+    let enc = crate::lounge::enc;
+    format!("https://github.com/Override92/AiSList/issues/new?template=report-ai-channel.md&title={}&body={}", enc(&title), enc(&body))
+}
+
 impl AiList {
     /// From the texts of the lists: an entry a line, "!" starting a comment.
     pub fn parse(texts: &[&str]) -> AiList {
@@ -125,6 +139,18 @@ mod tests {
 
     const IDS: &str = "! Title: x\r\n!\r\nUCLA_DiR1FfKNvjuUpBHmylQ\r\nUC4QobU6STFB0P71PMvOGN5A\r\n\r\n";
     const HANDLES: &str = "! - @channelhandle (YouTube handle format)\n@SuperCatLeague\n@%C3%89cho-1\n@Ünnep\n";
+
+    #[test]
+    fn a_report_names_the_channel_and_the_video() {
+        let decoded = |u: &str| percent_decoded(u.split_once("&title=").unwrap().1);
+        let u = report_url("https://www.youtube.com/@%C3%89cho_1", "dQw4w9WgXcQ");
+        assert!(u.starts_with("https://github.com/Override92/AiSList/issues/new?template=report-ai-channel.md&title=Add%20%40%C3%89cho_1%20to%20Blocklist&body=Channel"), "{u}");
+        let text = decoded(&u);
+        assert!(text.contains("Channel: https://youtube.com/@Écho_1\n"), "{text}");
+        assert!(text.contains("Evidence: https://youtu.be/dQw4w9WgXcQ\n"), "{text}");
+        let text = decoded(&report_url("UCabcdefghijklmnopqrstuv", "dQw4w9WgXcQ"));
+        assert!(text.contains("Channel: https://youtube.com/channel/UCabcdefghijklmnopqrstuv\n"), "{text}");
+    }
 
     #[test]
     fn channels_are_found_by_id_handle_and_address() {

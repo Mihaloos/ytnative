@@ -118,6 +118,18 @@ pub fn look_up(video_id: &str) -> bool {
     on
 }
 
+/// Worker: the address of AiSList's form for this video's channel (`own`: the channel id its card
+/// named), or what to tell instead.
+pub fn report_link(video_id: &str, own: Option<&str>) -> Result<String, &'static str> {
+    // The @handle where there is one: AiSList takes a channel by it.
+    let url = crate::player::ext().channel_url(video_id).ok().flatten();
+    let Some(channel) = url.as_deref().or(own.filter(|c| !c.is_empty())) else { return Err("The video's channel could not be found.") };
+    if list().is_some_and(|l| l.contains(channel) || own.is_some_and(|c| l.contains(c))) {
+        return Err("This channel is already on AiSList.");
+    }
+    Ok(yt_core::ext::aislist::report_url(channel, video_id))
+}
+
 /// Worker: takes the listed channels' videos out of `items`, looking up those without a channel.
 pub fn retain_unlisted(items: &mut Vec<Item>) {
     items.retain(|it| !(listed(it) || needs_lookup(it) && look_up(&it.id)));

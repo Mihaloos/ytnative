@@ -640,7 +640,7 @@ fn zx() -> String {
 }
 
 /// Percent-encodes per `application/x-www-form-urlencoded` (space as `%20`, which servers accept too).
-fn enc(s: &str) -> String {
+pub(crate) fn enc(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {

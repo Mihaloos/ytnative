@@ -32,6 +32,8 @@ enum Act {
     Play(String),
     /// Show this address as a QR code (url, title).
     Share(String, String),
+    /// AiSList's form for a video's channel (as `YtArg::ReportAi`).
+    ReportAi(String, String, Option<String>),
     /// A sidebar section: reload it.
     SectionRefresh(crate::store::Section),
     /// A sidebar section: a new name (key, current name).
@@ -317,7 +319,7 @@ const SUB_STYLES: &[&str] = &["outline", "shadow", "box"];
 const SUB_FONTS: &[&str] = &["default", "sans", "serif", "mono", "roboto"];
 
 /// Card-menu item kinds, in the default order, with their settings labels.
-pub const CARD_ITEMS: [(&str, &str); 22] = [
+pub const CARD_ITEMS: [(&str, &str); 23] = [
     ("play", "Card menu: Play"),
     ("play_start", "Card menu: Play from the start"),
     ("play_private", "Card menu: Play without history"),
@@ -340,6 +342,7 @@ pub const CARD_ITEMS: [(&str, &str); 22] = [
     ("info", "Card menu: Video info & chapters"),
     ("comments", "Card menu: Comments"),
     ("share", "Card menu: Share"),
+    ("report_ai", "Card menu: Report as AI channel"),
 ];
 
 /// Moves section `key` one place up (`d` < 0) or down among the sidebar's sections, past any
@@ -640,6 +643,9 @@ impl MenuScreen {
             if let Some(url) = super::share::link_of(&card.item, card.video_id()).filter(|_| !cx.views.store.settings.child_mode && !cx.views.store.kids) {
                 tagged.push(("share", tr("Share").to_string(), Act::Share(url, card.title.clone())));
             }
+            if let Some(v) = card.video_id().filter(|_| !cx.views.store.settings.child_mode && !cx.views.store.kids) {
+                tagged.push(("report_ai", tr("Report as AI channel").to_string(), Act::ReportAi(v.to_string(), card.title.clone(), card.item.channel_id.clone())));
+            }
             if let Some(ch) = card.item.channel.as_ref().filter(|_| !cx.views.store.settings.child_mode) {
                 // The channel's own page when the card's YouTube menu names it ("Go to channel"),
                 // else a search for its name (#46).
@@ -853,6 +859,7 @@ impl MenuScreen {
             acts.push((tr("Save to playlist\u{2026}").to_string(), Act::PickPlaylist(super::player::playing_video(st))));
             if !cx.views.store.settings.child_mode && !kids {
                 acts.push((tr("Share").to_string(), Act::Share(format!("https://youtu.be/{}", st.video_id), st.title.clone())));
+                acts.push((tr("Report as AI channel").to_string(), Act::ReportAi(st.video_id.clone(), st.title.clone(), Some(st.channel_id.clone()))));
             }
             if !cx.views.store.play_next.is_empty() {
                 acts.push((tr("Save the queue as a playlist on this TV").to_string(), Act::SaveQueue));
@@ -1034,7 +1041,7 @@ impl MenuScreen {
 
     fn run(&self, act: &Act, dir: i32, cx: &Cx<'_, YtHost>, fx: &mut Effects<'_, YtHost>) {
         // A page over the playing full-screen video: it is paused, not left playing unseen.
-        let covers = matches!(act, Act::OpenChannel(_) | Act::OpenPlaylist(_) | Act::SearchFor(_) | Act::Share(..) | Act::NewLocal(_) | Act::SaveQueue);
+        let covers = matches!(act, Act::OpenChannel(_) | Act::OpenPlaylist(_) | Act::SearchFor(_) | Act::Share(..) | Act::ReportAi(..) | Act::NewLocal(_) | Act::SaveQueue);
         if covers && cx.views.player.phase == crate::player::Phase::Playing && cx.views.player.mini.is_none() {
             fx.push(Fx::App(YtFx::TogglePause));
         }
@@ -1095,6 +1102,10 @@ impl MenuScreen {
             Act::Share(url, title) => {
                 fx.push(Fx::Nav(NavOp::Dismiss(self.list.entry)));
                 fx.push(Fx::Nav(NavOp::Push(YtArg::Share(url.clone(), title.clone()))));
+            }
+            Act::ReportAi(v, title, channel) => {
+                fx.push(Fx::Nav(NavOp::Dismiss(self.list.entry)));
+                fx.push(Fx::Nav(NavOp::Push(YtArg::ReportAi(v.clone(), title.clone(), channel.clone()))));
             }
             Act::SectionRefresh(sec) => {
                 fx.push(Fx::App(YtFx::Load(FeedKey::Section(*sec))));
