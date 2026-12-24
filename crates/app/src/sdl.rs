@@ -51,6 +51,7 @@ extern "C" {
     pub fn SDL_GL_CreateContext(win: *mut c_void) -> *mut c_void;
     pub fn SDL_GL_SetSwapInterval(interval: c_int) -> c_int;
     pub fn SDL_GL_SwapWindow(win: *mut c_void);
+    pub fn SDL_GL_GetDrawableSize(win: *mut c_void, w: *mut c_int, h: *mut c_int);
     pub fn SDL_PollEvent(ev: *mut c_void) -> c_int;
     pub fn SDL_GetTicks() -> u32;
     pub fn SDL_Delay(ms: u32);
@@ -74,7 +75,6 @@ pub const SDL_WINDOW_HIDDEN: u32 = 0x8;
 pub const SDL_WINDOW_ALLOW_HIGHDPI: u32 = 0x2000;
 #[cfg(windows)]
 extern "C" {
-    pub fn SDL_GL_GetDrawableSize(win: *mut c_void, w: *mut c_int, h: *mut c_int);
     pub fn SDL_GL_ResetAttributes();
     pub fn SDL_DestroyWindow(win: *mut c_void);
 }

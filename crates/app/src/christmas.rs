@@ -83,10 +83,9 @@ impl Splash {
     }
 
     fn load(&mut self) -> bool {
-        let Ok(img) = image::load_from_memory(PNG) else { return false };
-        let img = img.to_rgba8();
-        self.size = (img.width() as f32, img.height() as f32);
-        self.tex = plx_gfx::gfx::upload_rgba(0, img.width() as _, img.height() as _, img.as_raw().as_ptr());
+        let Some((w, h, px)) = plx_gfx::img::img_decode_owned(PNG) else { return false };
+        self.size = (w as f32, h as f32);
+        self.tex = plx_gfx::gfx::upload_rgba(0, w as _, h as _, px.as_ptr());
         self.tex != 0
     }
 }
@@ -115,7 +114,7 @@ mod tests {
 
     #[test]
     fn its_picture_reads() {
-        let i = image::load_from_memory(PNG).unwrap();
-        assert!(AT.0 + i.width() as f32 <= 1920.0 && AT.1 + i.height() as f32 <= 1080.0);
+        let (w, h, _) = plx_gfx::img::img_decode_owned(PNG).unwrap();
+        assert!(AT.0 + w as f32 <= 1920.0 && AT.1 + h as f32 <= 1080.0);
     }
 }
