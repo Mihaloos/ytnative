@@ -3,4 +3,4 @@
 - Fixed: on 2019 LG TVs whose videos need a repair through Homebrew Channel (UM7100, UM7600 and similar), a repair that fails now says why on the screen; rooted TVs were only told to install the app again. Thanks @Sanya-zmx for the report (#84)
 - 4:3, square and vertical videos stay larger beside the comments and the live chat, without wide black bars at their sides
 - Fixed: "Continue watching" mixed the videos of every account on the TV; each account (and the guest) now has its own list and its own resume positions. Thanks @Cucumberthe42nd for the report (#88)
-- New: a splash screen with the logo while the app starts, in place of the TV's grey one. Thanks @CaptechOmar for the suggestion (#89)
+- New: a splash screen with the logo while the app starts, in place of the TV's grey one, with a Santa hat over Christmas. Thanks @CaptechOmar for the suggestion (#89)
