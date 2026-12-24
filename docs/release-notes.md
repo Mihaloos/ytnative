@@ -1,0 +1,1 @@
+- Fixed: the CH+ / CH- buttons did nothing in the player with some remotes, which send other codes for them. Thanks @CaptechOmar for the report and for finding the codes (#90)

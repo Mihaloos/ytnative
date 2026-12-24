@@ -92,7 +92,14 @@ pub fn text(edit: plx_machine::machine::TextEdit, now: Tick) -> InputEvent<u32> 
 }
 
 pub fn key_input(sym: u32, wcode: u32, state: u32, now: Tick) -> InputEvent<u32> {
-    use plx_ui::consts::{classify, Key as K};
+    use plx_ui::consts::{classify, Key as K, WCODE_CH_DOWN_KEY, WCODE_CH_UP_KEY};
+    // CH+ / CH- have two pairs of codes in the TV's key table: 300 / 301, and LG's own 480 / 481,
+    // which some remotes send (#90).
+    let wcode = match wcode {
+        480 => WCODE_CH_UP_KEY,
+        481 => WCODE_CH_DOWN_KEY,
+        w => w,
+    };
     if matches!(classify(sym, wcode), K::PointerHidden) {
         // The Magic Remote's pointer timed out: back to D-pad focus.
         return ev(InputKind::PointerHidden, now);
@@ -114,4 +121,20 @@ pub fn key_input(sym: u32, wcode: u32, state: u32, now: Tick) -> InputEvent<u32>
         Edge::Down
     };
     InputEvent { at: now, source: Source::Sdl, kind: InputKind::Key { key, sym, wcode, edge, at_edge: false } }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both pairs of codes for CH+ / CH- arrive as the one the pages know (#90).
+    #[test]
+    fn channel_buttons() {
+        for (sent, seen) in [(300, 300), (301, 301), (480, 300), (481, 301), (482, 482), (450, 450)] {
+            for state in [1, 0] {
+                let e = key_input(0, sent, state, Tick { ms: 0, dt_us: 16_000 });
+                assert!(matches!(e.kind, InputKind::Key { wcode, .. } if wcode == seen), "{sent}");
+            }
+        }
+    }
 }
