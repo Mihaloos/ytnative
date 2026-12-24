@@ -6,6 +6,7 @@
 mod ai_channels;
 mod audio_only;
 mod ambient;
+mod christmas;
 mod crashtrace; // fatal-signal tracer -> /tmp/ytnative/crash.log (see `cargo xtask crash`)
 mod device;
 mod edge;
@@ -355,6 +356,7 @@ fn main() {
         let mut input_echo = 0u8;
         let mut clock_minute = 0u64;
         let mut perf = Perf::default();
+        let mut christmas = christmas::Splash::default();
         let mut pointer_at: Option<(f32, f32)> = None;
         let (mut edge_v, mut edge_h) = (edge::Glide::default(), edge::Glide::default());
         let (mut cursor_motion_at, mut cursor_hidden) = (0u32, true);
@@ -1077,6 +1079,7 @@ fn main() {
             // A key of a remote among this pass's input (the wheel and the pointer resting at an
             // edge scroll with arrows that carry no code).
             let remote_key = inputs.iter().any(|e| matches!(e.kind, plx_machine::machine::InputKind::Key { sym, wcode, .. } if sym != 0 || wcode != 0));
+            let pressed = mouse_down || inputs.iter().any(|e| matches!(e.kind, plx_machine::machine::InputKind::Key { edge: plx_machine::machine::Edge::Down, sym, wcode, .. } if sym != 0 || wcode != 0));
             let step_t0 = Instant::now();
             let r = d.frame_with(&mut rig, tick, inputs, results, &mut NoTap, false);
             perf.step(step_t0.elapsed().as_micros() as u64);
@@ -1142,6 +1145,12 @@ fn main() {
                 });
                 preview::punch();
                 mini_draw(&rig);
+                // (On the whole screen, as the TV's launch picture was: not in "Screen size".)
+                let (mut fw, mut fh) = (0, 0);
+                sdl::SDL_GL_GetDrawableSize(win, &mut fw, &mut fh);
+                sdl::glViewport(0, 0, fw, fh);
+                christmas.draw(&rig.store, pressed || !matches!(top, None | Some("browse")) || !d.surfaces_up().is_empty(), now);
+                sdl::glViewport(x, y, w, h);
                 tvhealth::draw();
                 #[cfg(windows)]
                 if let Some(r) = remote.as_mut() {

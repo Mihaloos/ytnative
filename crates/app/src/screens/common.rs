@@ -249,6 +249,13 @@ fn video_age_on(w: &yt_core::watch::WatchInfo, today: i64) -> Option<String> {
     w.published_text.clone().filter(|t| !t.is_empty())
 }
 
+/// Today's date on this TV's clock: (year, month 1..=12, day).
+pub fn today() -> (i32, u32, u32) {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
+    let (y, m, d) = yt_core::fsutil::civil_from_days((secs + local_offset_secs()).div_euclid(86_400));
+    (y as i32, m as u32, d as u32)
+}
+
 /// Days since 1970-01-01 of a calendar date (Howard Hinnant's algorithm).
 fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y } as i64;
