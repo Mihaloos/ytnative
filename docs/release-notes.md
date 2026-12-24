@@ -1,6 +1,0 @@
-- Fixed: rooted 2019 LG TVs (UM7100, UM7600 and similar) on which videos could not play because the TV refused ytnative's call to Homebrew Channel: it now asks over other connections too. Thanks @Sanya-zmx for the report (#84)
-- Fixed: Subscriptions left out live streams that YouTube lists only under "Most relevant"; streams that are live now come first. Thanks @diggerhire for the report (#86)
-- Fixed: on 2019 LG TVs whose videos need a repair through Homebrew Channel (UM7100, UM7600 and similar), a repair that fails now says why on the screen; rooted TVs were only told to install the app again. Thanks @Sanya-zmx for the report (#84)
-- 4:3, square and vertical videos stay larger beside the comments and the live chat, without wide black bars at their sides
-- Fixed: "Continue watching" mixed the videos of every account on the TV; each account (and the guest) now has its own list and its own resume positions. Thanks @Cucumberthe42nd for the report (#88)
-- New: a splash screen with the logo while the app starts, in place of the TV's grey one. Around Christmas the logo wears a Santa hat while Home loads (not in the languages of places where Christmas is not commonly celebrated). Thanks @CaptechOmar for the suggestion (#89)
