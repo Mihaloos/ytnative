@@ -809,7 +809,7 @@ impl Store {
     }
 
     /// The cards of "Continue watching" (nothing while the setting is off, nor on a YouTube Kids
-    /// profile: what was played on this TV is everybody's).
+    /// profile).
     fn continue_items(&self) -> Vec<Item> {
         if !self.settings.continue_watching_home || self.kids {
             return Vec::new();

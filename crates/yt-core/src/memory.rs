@@ -5,11 +5,15 @@
 //! - daily watch-time totals,
 //! - the cards of the videos with a stored position ("Continue watching" on Home).
 //!
+//! The positions and the cards are each account's own (and the guest's, #88); the rest is shared.
+//!
 //! Each map is size-limited and evicts the least recently used entries.
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 pub const FILE_NAME: &str = "player_memory.json";
 pub const MAX_CHANNEL_SPEEDS: usize = 300;
@@ -19,6 +23,8 @@ pub const MAX_POSITIONS: usize = 500;
 pub const MAX_WATCH_DAYS: usize = 90;
 /// Cards kept for "Continue watching" (title, channel, thumbnail of a partly watched video).
 pub const MAX_VIDEOS: usize = 300;
+/// Cards kept for an account while another is in use (a guest's all stay: they are its History).
+const MAX_AWAY_VIDEOS: usize = 60;
 /// Videos taken out of "Continue watching" kept out.
 const MAX_CONTINUE_HIDDEN: usize = 300;
 /// Positions this close to the start are not worth resuming.
@@ -126,6 +132,31 @@ impl Position {
     }
 }
 
+/// What one viewer watched, while another one is in use.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Away {
+    #[serde(default)]
+    positions: LruMap<Position>,
+    #[serde(default, deserialize_with = "lenient_cards")]
+    videos: LruMap<crate::model::Item>,
+    #[serde(default)]
+    continue_hidden: LruMap<u64>,
+}
+
+/// Who watches ([`set_viewer`]), and whether nobody else does on this TV.
+static VIEWER: Mutex<Option<(String, bool)>> = Mutex::new(None);
+
+/// The account in use from now on (`id` empty: none, or a guest): [`PlayerMemory::load`] gives its
+/// positions and cards. `alone`: no other account is on this TV. Saves when the file was another
+/// viewer's.
+pub fn set_viewer(id: &str, alone: bool) {
+    *VIEWER.lock().unwrap_or_else(|e| e.into_inner()) = Some((id.to_string(), alone));
+    let mut m = PlayerMemory::load_from(&crate::paths::data_file(FILE_NAME));
+    if m.switch(id, alone) {
+        let _ = m.save();
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlayerMemory {
     #[serde(default)]
@@ -148,6 +179,13 @@ pub struct PlayerMemory {
     /// Videos taken out of "Continue watching" (video id -> when), until played again.
     #[serde(default)]
     pub continue_hidden: LruMap<u64>,
+    /// Whose `positions`, `videos` and `continue_hidden` are (an account's id, empty: none or a
+    /// guest). `None`: a file from before each account had its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    viewer: Option<String>,
+    /// The other viewers' ones.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    away: BTreeMap<String, Away>,
     #[serde(skip)]
     path: Option<PathBuf>,
 }
@@ -163,8 +201,45 @@ fn lenient_cards<'de, D: serde::Deserializer<'de>>(d: D) -> Result<LruMap<crate:
 }
 
 impl PlayerMemory {
+    /// The file, with the positions and cards of the account in use ([`set_viewer`]).
     pub fn load() -> Self {
-        Self::load_from(&crate::paths::data_file(FILE_NAME))
+        let mut m = Self::load_from(&crate::paths::data_file(FILE_NAME));
+        let viewer = VIEWER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some((id, alone)) = viewer {
+            m.switch(&id, alone);
+        }
+        m
+    }
+
+    /// Puts the current viewer's record away and brings `id`'s out. False: it was `id`'s already.
+    fn switch(&mut self, id: &str, alone: bool) -> bool {
+        if self.viewer.as_deref() == Some(id) {
+            return false;
+        }
+        match self.viewer.replace(id.to_string()) {
+            // An older file: everybody's in one. With several accounts nobody knows whose a card
+            // is, so none is kept (YouTube's history still fills each account's "Continue
+            // watching"); the positions stay with the account in use, to resume from.
+            None => {
+                if !alone {
+                    self.videos.clear();
+                }
+            }
+            Some(old) => {
+                let mut was = Away {
+                    positions: std::mem::take(&mut self.positions),
+                    videos: std::mem::take(&mut self.videos),
+                    continue_hidden: std::mem::take(&mut self.continue_hidden),
+                };
+                if !old.is_empty() {
+                    was.videos.trim(MAX_AWAY_VIDEOS);
+                }
+                self.away.insert(old, was);
+                let now = self.away.remove(id).unwrap_or_default();
+                (self.positions, self.videos, self.continue_hidden) = (now.positions, now.videos, now.continue_hidden);
+            }
+        }
+        true
     }
 
     pub fn load_from(path: &Path) -> Self {
@@ -422,6 +497,42 @@ mod tests {
         m.forget_position("c");
         assert!(m.videos.peek("c").is_none());
         assert_eq!(m.continue_watching(10).len(), 1);
+    }
+
+    #[test]
+    fn each_account_has_its_own_continue_watching() {
+        let card = |id: &str| crate::model::Item { id: id.into(), title: id.into(), ..Default::default() };
+        let play = |m: &mut PlayerMemory, id: &str| {
+            m.set_position(id, 100, 1000);
+            m.remember_video(&card(id));
+        };
+        let row = |m: &PlayerMemory| m.continue_watching(10).iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+        let again = |m: &PlayerMemory| serde_json::from_str::<PlayerMemory>(&serde_json::to_string(m).unwrap()).unwrap();
+        let mut m = PlayerMemory::default();
+        m.set_channel_speed("UC1", Some(1.5));
+        play(&mut m, "old");
+        // An older file on a TV with one account: it is that account's.
+        let mut one = m.clone();
+        assert!(one.switch("anna", true));
+        assert_eq!(row(&one), ["old"]);
+        // With several, nobody knows whose: not in anyone's row, still resumed.
+        assert!(m.switch("anna", false));
+        assert!(row(&m).is_empty());
+        assert_eq!(m.position("old"), Some(100));
+        play(&mut m, "a");
+        let mut m = again(&m);
+        assert!(!m.switch("anna", false));
+        assert!(m.switch("ben", false));
+        assert!(row(&m).is_empty() && m.position("a").is_none());
+        play(&mut m, "b");
+        let mut m = again(&m);
+        assert!(m.switch("", false), "a guest");
+        assert!(row(&m).is_empty() && m.history().is_empty());
+        assert!(m.switch("anna", false));
+        assert_eq!(row(&m), ["a"]);
+        assert!(m.switch("ben", false));
+        assert_eq!(row(&m), ["b"]);
+        assert_eq!(m.channel_speed("UC1"), Some(1.5), "the rest is shared");
     }
 
     #[test]

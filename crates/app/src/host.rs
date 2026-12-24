@@ -585,6 +585,8 @@ pub struct AppRig {
     feeds_epoch: u64,
     /// Bumped whenever the account changes (`account_changed`).
     account_epoch: u64,
+    /// Whose record of watched videos `store.resume` is (`refresh_accounts`).
+    viewer: Option<String>,
     /// Pages that failed for the network and the screen that asked for each: loaded again when
     /// due (`Feed::retry_due`: the connection came back, or a while went by). The newest few.
     net_failed: Vec<(FeedKey, MachineId)>,
@@ -805,6 +807,7 @@ impl AppRig {
             signin_run: 0,
             feeds_epoch: 0,
             account_epoch: 0,
+            viewer: None,
             net_failed: Vec::new(),
             home_loaded: None,
             subs_restore: None,
@@ -885,7 +888,6 @@ impl AppRig {
         };
         rig.store.local = yt_core::local_playlists::Store::load();
         rig.store.watched = yt_core::watched::Watched::load();
-        rig.store.resume = yt_core::memory::PlayerMemory::load();
         rig.store.subs_position = std::fs::read_to_string(yt_core::paths::data_file(SUBS_POSITION_FILE))
             .ok()
             .map(|s| s.trim().to_string())
@@ -916,7 +918,14 @@ impl AppRig {
     /// Re-reads the account list (cheap: one small JSON file).
     pub fn refresh_accounts(&mut self) {
         let (list, current) = yt_core::accounts::list_and_current().unwrap_or_default();
-        yt_core::bell_channels::set_account(current.as_ref().map_or("", |c| c.id.as_str()));
+        let id = current.as_ref().map_or("", |c| c.id.as_str());
+        yt_core::bell_channels::set_account(id);
+        // What was watched on this TV is each account's own too (#88).
+        if self.viewer.as_deref() != Some(id) {
+            self.viewer = Some(id.to_string());
+            yt_core::memory::set_viewer(id, list.len() <= usize::from(current.is_some()));
+            self.store.resume = yt_core::memory::PlayerMemory::load();
+        }
         self.store.accounts = list
             .iter()
             .map(|a| crate::store::AccountRow { id: a.id.clone(), name: a.name.clone(), current: current.as_ref().is_some_and(|c| c.id == a.id), kids: a.is_kids(), avatar: a.avatar.clone() })
@@ -989,6 +998,7 @@ impl AppRig {
         let s = &mut self.store;
         s.subscribed.clear();
         s.rated.clear();
+        s.youtube_progress.clear();
         s.bell.clear();
         s.playlist_options.clear();
         s.video_info = None;
@@ -2099,9 +2109,12 @@ impl AppRig {
                         self.undo(undo);
                     }
                     self.refresh_groups();
-                    self.refresh_accounts();
+                    // (It reads the accounts again itself, once the video playing has left its
+                    // position with the account it was watched on.)
                     if accounts_changed {
                         self.account_changed();
+                    } else {
+                        self.refresh_accounts();
                     }
                     out.push((addr, YtMsg::Acted));
                 }
@@ -2221,12 +2234,12 @@ impl AppRig {
                 Work::IdentitiesSynced(changed) => {
                     crate::log(&format!("account identities: looked up (list changed: {changed})"));
                     if changed {
-                        let current = |r: &Self| r.store.accounts.iter().find(|a| a.current).map(|a| a.id.clone());
-                        let before = current(self);
-                        self.refresh_accounts();
+                        let before = self.store.accounts.iter().find(|a| a.current).map(|a| a.id.clone());
                         // The profile in use is gone (YouTube no longer lists it).
-                        if current(self) != before {
+                        if yt_core::accounts::current().ok().flatten().map(|a| a.id) != before {
                             self.account_changed();
+                        } else {
+                            self.refresh_accounts();
                         }
                     }
                 }
