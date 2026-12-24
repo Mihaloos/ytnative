@@ -3110,8 +3110,9 @@ fn autoplay_pick(w: &yt_core::watch::WatchInfo) -> Option<(String, Option<String
 /// Caption lines centred on `at.0`, `bottom` px above the screen's bottom edge, outlined; a line
 /// wider than `at.1` goes on in the next.
 fn draw_caption_at(p: plx_ui::Painter, m: &dyn plx_machine::machine::Measure, text: &str, size: i32, bottom: f32, ink: [f32; 4], at: (f32, f32)) {
-    let lines: Vec<String> = text.lines().filter(|l| !l.trim().is_empty()).flat_map(|l| ui::wrap_lines(m, l, at.1, size, true, 4)).collect();
-    draw_caption_styled(p, &lines, size, bottom, ink, at.0, SUB_STYLE.with(|s| s.get()));
+    let m = CapMeasure(m);
+    let lines: Vec<String> = text.lines().filter(|l| !l.trim().is_empty()).flat_map(|l| ui::wrap_lines(&m, l, at.1, size, true, 4)).collect();
+    draw_caption_styled(p, &m, &lines, size, bottom, ink, at.0, SUB_STYLE.with(|s| s.get()));
 }
 
 thread_local! {
@@ -3121,7 +3122,7 @@ thread_local! {
     static SUB_FACE: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
 }
 
-fn draw_caption_styled(p: plx_ui::Painter, lines: &[String], size: i32, bottom: f32, ink: [f32; 4], cx: f32, style: u8) {
+fn draw_caption_styled(p: plx_ui::Painter, m: &CapMeasure<'_>, lines: &[String], size: i32, bottom: f32, ink: [f32; 4], cx: f32, style: u8) {
     let lh = size as f32 * 1.3;
     let top = 1080.0 - bottom - lh * lines.len() as f32;
     let o = (size as f32 / 16.0).max(2.0);
@@ -3133,8 +3134,7 @@ fn draw_caption_styled(p: plx_ui::Painter, lines: &[String], size: i32, bottom: 
                 cap_text(p, line, cx + o * 1.2, y + o * 1.2, size, [0.0, 0.0, 0.0, 0.85]);
             }
             2 => {
-                let w = line.chars().count() as f32 * size as f32 * 0.52 + 32.0;
-                ui::fill(p, Rect::new(cx - w / 2.0, y - 4.0, w, lh), 6.0, [0.0, 0.0, 0.0, 0.72]);
+                ui::fill(p, caption_box(ui::text_width(m, line, size, true), size, cx, y), 6.0, [0.0, 0.0, 0.0, 0.72]);
             }
             _ => {
                 for (dx, dy) in [(-o, 0.0), (o, 0.0), (0.0, -o), (0.0, o), (-o, -o), (o, -o), (-o, o), (o, o)] {
@@ -3143,6 +3143,34 @@ fn draw_caption_styled(p: plx_ui::Painter, lines: &[String], size: i32, bottom: 
             }
         }
         cap_text(p, line, cx, y, size, ink);
+    }
+}
+
+/// The box behind a caption line `text_w` wide whose top is `y`: the same room on both sides, the
+/// letters in its middle (0.6 em under the text's top), as high as the lines are apart so that two
+/// lines' boxes meet.
+fn caption_box(text_w: f32, size: i32, cx: f32, y: f32) -> Rect {
+    let (size, pad) = (size as f32, 16.0);
+    let h = size * 1.3;
+    Rect::new(cx - text_w / 2.0 - pad, y + size * 0.6 - h / 2.0, text_w + 2.0 * pad, h)
+}
+
+/// Widths in the chosen subtitle font, as [`cap_text`] draws it (whatever `bold` says).
+struct CapMeasure<'a>(&'a dyn plx_machine::machine::Measure);
+
+impl plx_machine::machine::Measure for CapMeasure<'_> {
+    fn width(&self, s: &std::ffi::CStr, sz: i32, _bold: bool) -> f32 {
+        match SUB_FACE.with(|c| c.get()) {
+            0 => self.0.width(s, sz, true),
+            -1 => self.0.width(s, sz, false),
+            face => plx_gfx::text::text_width(s.as_ptr(), sz, ui::face_bits(face)),
+        }
+    }
+    fn cap_h(&self, sz: i32) -> f32 {
+        self.0.cap_h(sz)
+    }
+    fn line_h(&self, sz: i32) -> f32 {
+        self.0.line_h(sz)
     }
 }
 

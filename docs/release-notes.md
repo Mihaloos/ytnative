@@ -1,2 +1,3 @@
 - Fixed: the CH+ / CH- buttons did nothing in the player with some remotes, which send other codes for them. Thanks @CaptechOmar for the report and for finding the codes (#90)
 - Fixed: the shade behind the clock in the player was too large, with the time off its centre
+- Fixed: with the "Box" subtitle style, the box did not fit its line (much too narrow in Japanese, Chinese and Korean); long lines now also break by the width of the chosen subtitle font

@@ -894,7 +894,12 @@ pub fn full_count(n: u64) -> String {
 pub fn text_face(p: Painter, s: &str, x: f32, y: f32, size: i32, col: [f32; 4], align: i32, face: i32) -> f32 {
     let col = dimmed(col);
     let Ok(c) = CString::new(s.replace('\0', "")) else { return 0.0 };
-    p.text(c.as_ptr(), x, y, size, col, align, (face.clamp(0, 8) << 4) | (face <= 4) as i32)
+    p.text(c.as_ptr(), x, y, size, col, align, face_bits(face))
+}
+
+/// A subtitle face as the font engine takes it in place of the bold flag.
+pub fn face_bits(face: i32) -> i32 {
+    (face.clamp(0, 8) << 4) | (face <= 4) as i32
 }
 
 pub fn fill(p: Painter, r: Rect, rad: f32, col: [f32; 4]) {
