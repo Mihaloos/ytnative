@@ -1,5 +1,11 @@
 # ytnative: SmartTube for LG webOS
 
+> **Modified copy** of [danzig666/ytnative](https://github.com/danzig666/ytnative) 0.2.103 (GPL-3.0),
+> branch `doma`, changed since 2026-12-24 for one TV (LG webOS 4), not supported for others. Changes:
+> videos start on streams that are not cut off partway, the player script is prepared at the start,
+> Home from the last run shows at once with videos similar to the ones watched on the TV, similar
+> videos and a countdown at the end of a video, Czech by default, no windows at the start.
+
 **ytnative is basically [SmartTube](https://github.com/yuliskov/smarttube) ported to LG webOS TVs.**
 It is the same idea (an ad-free YouTube client made for the TV, with SponsorBlock, DeArrow,
 Return YouTube Dislike and a big settings menu) rebuilt as a native Rust app. There is no browser

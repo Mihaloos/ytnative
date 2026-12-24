@@ -490,6 +490,8 @@ enum Work {
     /// were cleared: another account or region) is dropped.
     Page { epoch: u64, key: FeedKey, page: yt_core::model::Page, append: bool, failed: Option<String> },
     Shelf { epoch: u64, key: FeedKey, row: usize, token: String, result: Result<(Vec<yt_core::model::Item>, Option<String>), String> },
+    /// Home as it was last loaded, shown until this run's comes (of `feeds_epoch`).
+    KeptHome { epoch: u64, page: yt_core::model::Page },
     /// The account's YouTube history, read for Home's "Continue watching" (of `feeds_epoch`).
     ContinueHistory { epoch: u64, result: Result<Vec<yt_core::model::Item>, String> },
     /// Leads with `AppRig::suggest_seq` when asked: an older query's are dropped.
@@ -768,6 +770,9 @@ impl AppRig {
         let existed = yt_core::paths::data_file("settings.json").exists();
         let mut settings = Settings::load();
         crate::device::apply_once(&mut settings);
+        if settings.apply_own_defaults() {
+            settings.save();
+        }
         if crate::whats_new::on_start(&mut settings, existed) {
             settings.save();
         }
@@ -1559,6 +1564,18 @@ impl AppRig {
         });
     }
 
+    /// Home has come: YouTube's player script is made ready now, before a video needs it (minutes
+    /// of work on a TV after each YouTube player release, nothing when it was done before).
+    fn prepare_player(&mut self) {
+        let session = self.session.clone();
+        let _ = plx_base::task::spawn("player-script", move || {
+            let Ok((http, Some(url))) = with_session(&session, |s| Ok((s.http.clone(), s.cfg.player_url.clone()))) else { return };
+            if let Err(e) = yt_core::jsc::Player::load(&http, &url) {
+                crate::log(&format!("player script: {e:#}"));
+            }
+        });
+    }
+
     /// One live chat request (it waits its turn on the worker; see `crate::live_chat`).
     fn spawn_live_chat(&mut self, from: MachineId, poll: crate::live_chat::Poll) {
         let gen = poll.gen;
@@ -1964,8 +1981,18 @@ impl AppRig {
         }
         for (addr, work) in done {
             match work {
-                Work::Page { epoch, .. } | Work::Shelf { epoch, .. } | Work::ContinueHistory { epoch, .. } if epoch != self.feeds_epoch => {
+                Work::Page { epoch, .. } | Work::Shelf { epoch, .. } | Work::ContinueHistory { epoch, .. } | Work::KeptHome { epoch, .. } if epoch != self.feeds_epoch => {
                     crate::log("feed: an answer for lists cleared since was dropped");
+                }
+                Work::KeptHome { page, .. } => {
+                    let home = FeedKey::Section(Section::Home);
+                    // Only while Home is still on its way with nothing on screen.
+                    if page.item_count() > 0 && self.store.feed(&home).is_some_and(|f| f.loading && f.cards.is_empty()) {
+                        self.store.apply(&home, page, false);
+                        self.store.mark_loading(&home);
+                        crate::log(&format!("feed home: {} cards kept from the last run", self.store.cards(&home).len()));
+                        out.push((addr, YtMsg::Loaded(home)));
+                    }
                 }
                 Work::ContinueHistory { result, .. } => match result {
                     // Home's row changes in place (its `gen`), as after playing a video.
@@ -2047,6 +2074,7 @@ impl AppRig {
                         let before = if append { self.store.cards(&key).len() } else { 0 };
                         if key == FeedKey::Section(Section::Home) && !append {
                             self.home_loaded = Some((self.now_ms, addr.to));
+                            self.prepare_player();
                         }
                         self.store.apply(&key, page, append);
                         crate::log(&format!("feed {}: {} cards", key.log_name(), self.store.cards(&key).len()));
@@ -3782,6 +3810,76 @@ fn local_history() -> yt_core::model::Page {
     yt_core::model::Page { shelves: vec![yt_core::model::Shelf { items, ..Default::default() }], ..Default::default() }
 }
 
+/// Where the last Home of a viewer without an account is kept.
+fn kept_home_path() -> std::path::PathBuf {
+    yt_core::paths::data_file("home_page.json")
+}
+
+fn kept_home() -> Option<yt_core::model::Page> {
+    serde_json::from_slice(&std::fs::read(kept_home_path()).ok()?).ok()
+}
+
+/// Keeps Home for the next start: its cards only (tokens and card menus go stale).
+fn keep_home(page: &yt_core::model::Page) {
+    let mut kept = yt_core::model::Page { shelves: page.shelves.clone(), ..Default::default() };
+    for s in kept.shelves.iter_mut() {
+        s.continuation = None;
+        for it in s.items.iter_mut() {
+            it.menu.clear();
+        }
+    }
+    let saved = serde_json::to_vec(&kept).map_err(anyhow::Error::from).and_then(|b| yt_core::fsutil::write_atomic(&kept_home_path(), &b));
+    if let Err(e) = saved {
+        crate::log(&format!("home: not kept for the next start: {e:#}"));
+    }
+}
+
+/// How many of the videos watched last Home's "Similar" row is made from, and its length.
+const SIMILAR_FROM: usize = 3;
+const SIMILAR_MAX: usize = 24;
+
+/// One row out of several lists of suggestions: the first of each, then the second of each...;
+/// every video once, without those in `skip`.
+fn mixed(lists: &[Vec<yt_core::model::Item>], skip: &std::collections::HashSet<String>) -> Vec<yt_core::model::Item> {
+    let mut out: Vec<yt_core::model::Item> = Vec::new();
+    for i in 0..lists.iter().map(Vec::len).max().unwrap_or(0) {
+        for it in lists.iter().filter_map(|l| l.get(i)) {
+            if out.len() < SIMILAR_MAX && it.kind == yt_core::model::ItemKind::Video && !skip.contains(&it.id) && !out.iter().any(|o| o.id == it.id) {
+                out.push(it.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Signed out, Home: first the videos YouTube suggests next to the ones watched here last, then
+/// YouTube's own page. With neither, what was watched here: once something was played, Home is
+/// never empty. The session's lock is let go between the requests (a video about to start waits
+/// for it).
+fn signed_out_home(session: &Mutex<Option<yt_core::session::Session>>, mut page: yt_core::model::Page) -> yt_core::model::Page {
+    use yt_core::model::Shelf;
+    let watched = yt_core::memory::PlayerMemory::load().history();
+    let mut lists = Vec::new();
+    for v in watched.iter().take(SIMILAR_FROM) {
+        match with_session(session, |s| s.watch(&v.id, None)) {
+            Ok(w) => lists.push(w.suggestions.into_iter().flat_map(|s| s.items).collect()),
+            Err(e) => crate::log(&format!("home: no suggestions for {}: {e:#}", v.id)),
+        }
+    }
+    let skip = watched.iter().take(SIMILAR_FROM).chain(watched.iter().filter(|v| v.progress == Some(100))).map(|v| v.id.clone()).collect();
+    let similar = mixed(&lists, &skip);
+    crate::log(&format!("home: {} cards from YouTube, {} similar to what was watched here", page.item_count(), similar.len()));
+    if !similar.is_empty() {
+        page.shelves.insert(0, Shelf { title: crate::store::SIMILAR_TO_WATCHED.into(), items: similar, ..Default::default() });
+    } else if page.item_count() == 0 && !watched.is_empty() {
+        page.shelves = vec![Shelf { title: "History".into(), items: watched, ..Default::default() }];
+    }
+    if page.item_count() > 0 {
+        keep_home(&page);
+    }
+    page
+}
+
 /// Signed out, Subscriptions: the newest videos of the channels subscribed to on this TV, from
 /// their RSS feeds, as a channel group's page (#68).
 fn local_subscriptions(http: &reqwest::blocking::Client) -> anyhow::Result<yt_core::model::Page> {
@@ -3854,6 +3952,11 @@ fn load_page(session: &Mutex<Option<yt_core::session::Session>>, epoch: u64, key
         // Taken by `load_public_page`.
         (None, FeedKey::Group(_)) => Ok(Default::default()),
     }));
+    let home = continuation.is_none() && *key == FeedKey::Section(Section::Home);
+    let r = r.map(|page| match home && with_session(session, |s| Ok(!s.signed_in())).unwrap_or(false) {
+        true => signed_out_home(session, page),
+        false => page,
+    });
     // YouTube no longer orders search results by upload date: newest first is done here.
     let r = r.map(|mut page| {
         if let FeedKey::Search { params: Some(p), .. } = key {
@@ -3919,6 +4022,10 @@ impl Rig<YtHost> for AppRig {
                 self.store.mark_loading(&key);
                 if key == FeedKey::Section(Section::Home) {
                     self.fetch_continue_history(from);
+                    if !self.store.signed_in && self.store.cards(&key).is_empty() {
+                        let epoch = self.feeds_epoch;
+                        self.spawn(from, "kept home", move |_| Work::KeptHome { epoch, page: kept_home().unwrap_or_default() });
+                    }
                 }
                 let epoch = self.feeds_epoch;
                 self.spawn(from, "feed", move |s| load_page(s, epoch, &key, None));
@@ -4488,5 +4595,24 @@ fn player_card(v: &PlayerView) -> yt_core::model::Item {
         badge: (secs > 0).then_some(badge),
         endpoint: Some(Endpoint::Watch { video_id: v.video_id.clone(), playlist_id: None, params: None }),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod similar_tests {
+    use super::*;
+    use yt_core::model::{Item, ItemKind};
+
+    #[test]
+    fn suggestions_of_the_last_videos_take_turns() {
+        let v = |id: &str| Item { kind: ItemKind::Video, id: id.into(), ..Default::default() };
+        let mix = Item { kind: ItemKind::Mix, ..v("m") };
+        let lists = [vec![v("a"), mix, v("b")], vec![v("c"), v("a"), v("seen"), v("d")]];
+        let skip = ["seen".to_string()].into_iter().collect();
+        let ids: Vec<String> = mixed(&lists, &skip).into_iter().map(|i| i.id).collect();
+        assert_eq!(ids, ["a", "c", "b", "d"]);
+        let many: Vec<Item> = (0..100).map(|i| v(&i.to_string())).collect();
+        assert_eq!(mixed(&[many], &Default::default()).len(), SIMILAR_MAX);
+        assert!(mixed(&[], &Default::default()).is_empty());
     }
 }

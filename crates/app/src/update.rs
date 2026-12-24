@@ -6,7 +6,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const MANIFEST: &str = "https://github.com/danzig666/ytnative/releases/latest/download/io.github.danzig666.ytnative.manifest.json";
+const MANIFEST: &str = "https://github.com/Mihaloos/ytnative/releases/latest/download/io.github.danzig666.ytnative.manifest.json";
 /// The automatic check runs at a start at most this often.
 const AUTO_EVERY_SECS: u64 = 20 * 3600;
 pub const NEEDS_HBCHANNEL: &str = "Homebrew Channel is needed to install updates";
@@ -150,7 +150,8 @@ pub fn start_auto_check() {
     }
     let last = std::fs::read_to_string(stamp_path()).ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0);
     if now_secs().saturating_sub(last) >= AUTO_EVERY_SECS {
-        check(true);
+        // No question over Home: the About page says when there is a newer version.
+        check(false);
     }
 }
 

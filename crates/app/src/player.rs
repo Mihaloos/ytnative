@@ -1336,7 +1336,19 @@ pub(crate) fn load_extras(video_id: &str, session: &Mutex<Option<yt_core::sessio
         }
     }
     publish(&ex);
-    match crate::host::with_session(session, |s| Ok((s.watch(video_id, prefs.playlist.as_deref())?, s.signed_in()))) {
+    // Asked again when it fails: without it there are no suggestions and no next video at the end.
+    let ask = || crate::host::with_session(session, |s| Ok((s.watch(video_id, prefs.playlist.as_deref())?, s.signed_in())));
+    let mut watch = ask();
+    for secs in [2, 5, 15] {
+        let Err(e) = &watch else { break };
+        crate::log(&format!("watch info: {e:#}; again in {secs} s"));
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+        if status.lock().unwrap().video_id != video_id {
+            return;
+        }
+        watch = ask();
+    }
+    match watch {
         Ok((mut w, signed_in)) => {
             // The channel's bell as YouTube has it decides whether the Notifications section
             // shows its new videos ("All": yes; other choices, or not subscribed: no).

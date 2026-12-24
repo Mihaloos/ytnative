@@ -597,7 +597,8 @@ impl Store {
         let base = if append { self.cards(k).len() } else { 0 };
         // Lists rebuilt after an edit on this TV keep their cards' elements, so focus stays on
         // the same video (or list) when the order changes.
-        let reuse: HashMap<String, u32> = if !append && matches!(k, FeedKey::Local(_) | FeedKey::Section(Section::Library)) {
+        // Home too: the page kept from the last run gives way to the fresh one under the viewer.
+        let reuse: HashMap<String, u32> = if !append && matches!(k, FeedKey::Local(_) | FeedKey::Section(Section::Library | Section::Home)) {
             self.cards(k).iter().map(|c| (c.item.id.clone(), c.elem)).collect()
         } else {
             Default::default()
@@ -1148,6 +1149,8 @@ impl<'a> Filter<'a> {
     }
 }
 
+/// The title of Home's row of videos like the ones watched here last (translated where it is drawn).
+pub const SIMILAR_TO_WATCHED: &str = "Similar to what you watched";
 /// The title of Home's own row of partly watched videos (translated where it is drawn).
 pub const CONTINUE_WATCHING: &str = "Continue watching";
 /// Cards in that row at most.

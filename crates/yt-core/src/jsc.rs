@@ -132,7 +132,26 @@ fn cache_file(id: &str) -> std::path::PathBuf {
     crate::paths::data_file(&format!("player-{id}.json"))
 }
 
+/// What tells whether a cache file is usable, without its large script.
+#[derive(Deserialize)]
+struct CachedHead {
+    url: String,
+    solver: String,
+}
+
 impl Player {
+    /// Whether [`load`](Self::load) answers at once for `url`: it is in memory, or its prepared
+    /// file is on disk.
+    pub fn is_ready(url: &str) -> bool {
+        if LOADED.lock().unwrap().as_ref().is_some_and(|p| p.url == url) {
+            return true;
+        }
+        player_id(url)
+            .and_then(|id| std::fs::read_to_string(cache_file(id)).ok())
+            .and_then(|s| serde_json::from_str::<CachedHead>(&s).ok())
+            .is_some_and(|h| h.url == url && h.solver == SOLVER_VERSION)
+    }
+
     /// The player at `url`, from memory, the disk cache, or downloaded and preprocessed (slow,
     /// once per player build). Older cache files are removed when a new build is prepared.
     pub fn load(http: &reqwest::blocking::Client, url: &str) -> Result<Arc<Player>> {

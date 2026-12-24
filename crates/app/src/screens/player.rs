@@ -25,6 +25,8 @@ const T_TICK: TimerId = TimerId(2);
 const T_SUGG_HOLD: TimerId = TimerId(3);
 /// OK held on the subtitles button ("Hold OK on the player's Subtitles button for the languages").
 const T_CC_HOLD: TimerId = TimerId(4);
+/// How long the end of a video offers the similar ones before the next starts by itself.
+const NEXT_AFTER_MS: u32 = 10_000;
 const SUGG_HOLD_MS: u32 = 500;
 
 const WCODE_PLAY: u32 = 450;
@@ -52,6 +54,9 @@ pub struct PlayerScreen {
     playlist: Option<String>,
     hud: bool,
     ended_handled: bool,
+    /// The video ended and the next one starts at this time (views.now_ms clock), unless a key
+    /// is pressed first.
+    next_at: Option<(u32, crate::next_up::EndAction)>,
     /// A page is over the player (Info, comments, chapters): its timers still run, but a page
     /// operation would act on that page, not on the player (a Replace swapped the Info page out
     /// and left this player running under the next one), so the end waits until it is uncovered.
@@ -123,6 +128,7 @@ impl PlayerScreen {
             playlist,
             hud: true,
             ended_handled: false,
+            next_at: None,
             covered: false,
             minimize_at: None,
             preview_until: 0,
@@ -411,7 +417,9 @@ fn yt_order(cx: &Cx<'_, YtHost>) -> Vec<usize> {
 fn suggestions(cx: &Cx<'_, YtHost>) -> Vec<yt_core::model::Item> {
     let Some(w) = cx.views.player.extras.watch.as_ref() else { return Vec::new() };
     let mut out: Vec<yt_core::model::Item> = Vec::new();
-    for it in w.suggestions.iter().flat_map(|s| s.items.iter()) {
+    // The video that plays next by itself stands first (a playlist has a row of its own).
+    let next = w.autoplay_next.iter().filter(|n| w.playlist.is_none() && !n.title.is_empty());
+    for it in next.chain(w.suggestions.iter().flat_map(|s| s.items.iter())) {
         if matches!(it.endpoint, Some(yt_core::model::Endpoint::Watch { .. })) && !out.iter().any(|o| o.id == it.id) && it.id != w.video_id && !crate::ai_channels::reported(it) {
             out.push(it.clone());
         }
@@ -596,10 +604,43 @@ impl PlayerScreen {
 
     /// The video ended: what comes next, per the playback mode.
     fn on_ended(&mut self, cx: &Cx<'_, YtHost>, fx: &mut Effects<'_, YtHost>) {
-        match end_of_video(cx.views.store, cx.views.player, &self.video_id, cx.views.now_ms) {
-            crate::next_up::EndAction::Stay => self.show_hud(cx, fx),
+        use crate::next_up::EndAction;
+        let p = cx.views.player;
+        let alone = !in_a_list(cx.views.store, &self.video_id) && p.extras.watch.as_ref().is_none_or(|w| w.playlist.is_none());
+        match end_of_video(cx.views.store, p, &self.video_id, cx.views.now_ms) {
+            EndAction::Stay => self.end_page(None, cx, fx),
+            // YouTube's pick: the similar videos are offered first, for a moment. Not to a
+            // darkened screen or an audio-only one: nobody is looking.
+            a @ EndAction::Go(..) if alone && !self.dimmed && !p.audio_only => self.end_page(Some(a), cx, fx),
             a => self.carry_out(a, fx),
         }
+    }
+
+    /// The end of a video: the similar videos over the last picture, and the next one after
+    /// [`NEXT_AFTER_MS`] when there is one (`next`).
+    fn end_page(&mut self, next: Option<crate::next_up::EndAction>, cx: &Cx<'_, YtHost>, fx: &mut Effects<'_, YtHost>) {
+        self.compact = false;
+        if rows(cx, &self.video_id).contains(&RowKind::Suggestions) {
+            self.osd_sel = None;
+            self.sugg_kind = RowKind::Suggestions;
+            self.sugg_sel = Some(0);
+        }
+        self.next_at = next.map(|a| (cx.views.now_ms.wrapping_add(NEXT_AFTER_MS), a));
+        self.show_hud(cx, fx);
+    }
+
+    /// The countdown to the next video, above the similar videos.
+    fn draw_next(&self, p: plx_ui::Painter, m: &dyn plx_machine::machine::Measure, cx: &Cx<'_, YtHost>) {
+        let Some((at, a)) = &self.next_at else { return };
+        let secs = ((at.wrapping_sub(cx.views.now_ms) as i32).max(0) as u32).div_ceil(1000);
+        let line = crate::i18n::tr("Next video in {} s").replace("{}", &secs.to_string());
+        ui::text_raw(p, &line, 960.0, 270.0, 44, ui::WHITE, ui::ALIGN_CENTER, true);
+        if let crate::next_up::EndAction::Go(v, _) = a {
+            if let Some(it) = suggestions(cx).into_iter().find(|it| it.id == *v) {
+                ui::text_cut(p, m, &it.title, 960.0, 336.0, 1500.0, 32, ui::DIM, ui::ALIGN_CENTER, false);
+            }
+        }
+        ui::text(p, "Press BACK to stay here", 960.0, 392.0, 26, ui::DIM, ui::ALIGN_CENTER, false);
     }
 
     /// OK on the card in column `col` of row `row` ([`rows`]): the playlist's Shuffle switches;
@@ -898,6 +939,7 @@ impl Machine<YtHost> for PlayerScreen {
             }
             ScreenEvent::Cover => {
                 self.covered = true;
+                self.next_at = None;
                 self.minimize_at = None;
                 self.cc_press = false;
                 Handled::No
@@ -992,6 +1034,12 @@ impl Machine<YtHost> for PlayerScreen {
                 // End of video: repeat or autoplay according to settings.
                 if p.phase != Phase::Ended {
                     self.ended_handled = false; // seeking back from the end ends it again later
+                    self.next_at = None;
+                }
+                if self.next_at.as_ref().is_some_and(|(at, _)| cx.views.now_ms.wrapping_sub(*at) as i32 >= 0) {
+                    if let Some((_, a)) = self.next_at.take() {
+                        self.carry_out(a, fx);
+                    }
                 }
                 if p.phase == Phase::Ended && !self.ended_handled && !self.covered {
                     self.ended_handled = true;
@@ -1038,6 +1086,8 @@ impl Machine<YtHost> for PlayerScreen {
             ScreenEvent::Input(InputEvent { kind: InputKind::Click { x, y, .. }, .. }) => {
                 let st = cx.views.player;
                 let (x, y) = (*x, *y);
+                // As a key: it stops the countdown to the next video.
+                let counting = self.next_at.take().is_some();
                 // As a key: a dim a key lifts is lifted by the click, which does nothing else.
                 self.last_key_ms = cx.views.now_ms;
                 if self.dimmed {
@@ -1070,6 +1120,11 @@ impl Machine<YtHost> for PlayerScreen {
                         self.show_hud(cx, fx);
                         return Handled::Yes;
                     }
+                }
+                if counting {
+                    // Beside the cards: that was all the click was for.
+                    fx.invalidate(plx_machine::present::Provenance::Input);
+                    return Handled::Yes;
                 }
                 let bar = if yt { self.yt_bar } else { Rect::new(96.0, 900.0, 1728.0, 8.0) };
                 let on_bar = !rows_full && (bar.y - 24.0..=bar.y + 40.0).contains(&y) && (bar.x..=bar.x + bar.w).contains(&x);
@@ -1104,6 +1159,11 @@ impl Machine<YtHost> for PlayerScreen {
                 self.ptr_quiet = true;
                 self.ptr_anchor = None;
                 self.last_key_ms = cx.views.now_ms;
+                // Any key stops the countdown to the next video; BACK does nothing else.
+                if *edge == Edge::Down && self.next_at.take().is_some() && *key == Key::Back {
+                    fx.invalidate(plx_machine::present::Provenance::Input);
+                    return Handled::Yes;
+                }
                 self.seek_repeat = *edge == Edge::Repeat;
                 // The compact seek view lasts while seeking; another key (or the controls coming
                 // back) brings the whole controls back, as SmartTube's full mode.
@@ -2326,6 +2386,7 @@ impl PlayerScreen {
         if let Some((bar, frac)) = preview {
             storyboard_preview(p, st, self.seek_target.unwrap_or(st.position_ms), bar, frac);
         }
+        self.draw_next(p, m, cx);
         common::toast_at(p, cx, 560.0 + dy);
     }
 }
@@ -2800,6 +2861,7 @@ impl PlayerScreen {
             ui::text_raw(p, &heading, 96.0, y - 58.0, if on { 36 } else { 30 }, if on { ui::WHITE } else { ui::DIM }, ui::ALIGN_LEFT, true);
             self.draw_row(p, m, cx, r, self.sugg_sel.filter(|_| on), *y);
         }
+        self.draw_next(p, m, cx);
         common::toast(p, cx);
     }
 

@@ -104,7 +104,8 @@ static TV_FIRST_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 
 /// "Fast video start" (the app's setting, off by default): videos start on the ring, whose URLs
 /// YouTube may cut off partway (the player then moves on to the TV client's). Off, the TV client
-/// is asked first: a few seconds slower to start, never cut off.
+/// is asked first: a few seconds slower to start, never cut off (while its player script is still
+/// being prepared, videos start on the ring all the same).
 static FAST_START: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_fast_start(on: bool) {
@@ -148,7 +149,10 @@ pub fn resolve_as(api: &Api, video_id: &str, bearer: Option<&str>, page_id: Opti
     // case no later client does better (engine B still plays VP9/AV1).
     let mut partial: Option<Resolved> = None;
     RING_PASSED_OVER.lock().unwrap().clear();
-    if TV_FIRST_ONCE.swap(false, std::sync::atomic::Ordering::Relaxed) || !FAST_START.load(std::sync::atomic::Ordering::Relaxed) {
+    // The TV client needs the player script prepared, which takes minutes on a TV after each
+    // YouTube player release: until it is, a video starts on the ring instead of waiting.
+    let ready = || api.cfg.player_url.as_deref().is_some_and(crate::jsc::Player::is_ready);
+    if TV_FIRST_ONCE.swap(false, std::sync::atomic::Ordering::Relaxed) || (!fast_start() && ready()) {
         match tv_as(api, video_id, bearer, page_id) {
             Ok(Ok(mut r)) => {
                 r.age_restricted = None; // nobody was asked who would have refused for it

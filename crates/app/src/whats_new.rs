@@ -11,7 +11,7 @@ use std::sync::Mutex;
 /// The notes of this build: the file at the commit it was built from (for a release, that
 /// release's notes; the release workflow empties the file only after tagging).
 const BUILT_IN: &str = include_str!("../../../docs/release-notes.md");
-const RELEASES: &str = "https://api.github.com/repos/danzig666/ytnative/releases?per_page=40";
+const RELEASES: &str = "https://api.github.com/repos/Mihaloos/ytnative/releases?per_page=40";
 /// How long the window waits for the releases from GitHub before showing the built-in notes
 /// (it takes the downloaded ones over if they come while it is open).
 const WAIT_MS: u32 = 5000;
