@@ -49,7 +49,8 @@ pub struct Splash {
 }
 
 impl Splash {
-    /// Over the page just drawn. `busy`: a key was pressed, or another page than the first is up.
+    /// Over the page just drawn. `busy`: a key was pressed, or another page than the first is up
+    /// ("What's new" waits under the hat).
     pub fn draw(&mut self, store: &Store, busy: bool, now: u32) {
         if self.on == Some(false) {
             return;
@@ -80,6 +81,11 @@ impl Splash {
         crate::ui::fill(p, Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, [0.0, 0.0, 0.0, a]);
         p.tex_uv(self.tex, [0.0, 0.0, 1.0, 1.0], Rect::new(AT.0, AT.1, self.size.0, self.size.1), 0.0, [1.0, 1.0, 1.0, a]);
         crate::ui::animating();
+    }
+
+    /// The hat hides the page under it (not while it fades).
+    pub fn covers(&self) -> bool {
+        self.on == Some(true) && self.ended.is_none()
     }
 
     fn load(&mut self) -> bool {

@@ -357,6 +357,8 @@ fn main() {
         let mut clock_minute = 0u64;
         let mut perf = Perf::default();
         let mut christmas = christmas::Splash::default();
+        // A key pressed over the hat is not released yet.
+        let mut christmas_key = false;
         let mut pointer_at: Option<(f32, f32)> = None;
         let (mut edge_v, mut edge_h) = (edge::Glide::default(), edge::Glide::default());
         let (mut cursor_motion_at, mut cursor_hidden) = (0u32, true);
@@ -1080,6 +1082,19 @@ fn main() {
             // edge scroll with arrows that carry no code).
             let remote_key = inputs.iter().any(|e| matches!(e.kind, plx_machine::machine::InputKind::Key { sym, wcode, .. } if sym != 0 || wcode != 0));
             let pressed = mouse_down || inputs.iter().any(|e| matches!(e.kind, plx_machine::machine::InputKind::Key { edge: plx_machine::machine::Edge::Down, sym, wcode, .. } if sym != 0 || wcode != 0));
+            // "What's new" is still under the hat: the key that ends the hat must not close it unseen.
+            let news = |d: &Dispatcher<YtHost>| d.top_screen().map(|s| s.name()) == Some("whats_new") || d.surfaces_up().iter().any(|(_, n)| *n == "whats_new");
+            // (Its release too: OK closes that page on the release.)
+            if christmas_key || (christmas.covers() && news(&d)) {
+                inputs.retain(|e| match e.kind {
+                    plx_machine::machine::InputKind::Key { edge, .. } => {
+                        christmas_key = edge != plx_machine::machine::Edge::Up;
+                        false
+                    }
+                    plx_machine::machine::InputKind::Click { .. } => false,
+                    _ => true,
+                });
+            }
             let step_t0 = Instant::now();
             let r = d.frame_with(&mut rig, tick, inputs, results, &mut NoTap, false);
             perf.step(step_t0.elapsed().as_micros() as u64);
@@ -1149,7 +1164,7 @@ fn main() {
                 let (mut fw, mut fh) = (0, 0);
                 sdl::SDL_GL_GetDrawableSize(win, &mut fw, &mut fh);
                 sdl::glViewport(0, 0, fw, fh);
-                christmas.draw(&rig.store, pressed || !matches!(top, None | Some("browse")) || !d.surfaces_up().is_empty(), now);
+                christmas.draw(&rig.store, pressed || !matches!(top, None | Some("browse" | "whats_new")) || d.surfaces_up().iter().any(|(_, n)| *n != "whats_new"), now);
                 sdl::glViewport(x, y, w, h);
                 tvhealth::draw();
                 #[cfg(windows)]
