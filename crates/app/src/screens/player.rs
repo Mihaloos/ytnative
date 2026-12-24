@@ -1829,9 +1829,9 @@ impl Screen<YtHost> for PlayerScreen {
                 ui::text(p, &common::date_text(), 1824.0, ROW_A_Y + 34.0, 26, ui::DIM, ui::ALIGN_RIGHT, false);
             }
             let time = common::clock(&cx.views);
-            let w = 25.0 * time.chars().count() as f32 + 60.0;
-            ui::fill(p, Rect::new(1852.0 - w, 22.0, w, 76.0), 24.0, [0.0, 0.0, 0.0, 0.45]);
-            ui::text(p, &time, 1824.0, 34.0, 40, ui::WHITE, ui::ALIGN_RIGHT, true);
+            let plate = clock_plate(ui::text_width(f.measure, &time, 40, true));
+            ui::fill(p, plate, 20.0, [0.0, 0.0, 0.0, 0.45]);
+            ui::text_raw(p, &time, plate.x + plate.w / 2.0, 34.0, 40, ui::WHITE, ui::ALIGN_CENTER, true);
         }
         // Right of the lower row: remaining time, position / duration (or live).
         if st.live {
@@ -2328,6 +2328,15 @@ impl PlayerScreen {
         }
         common::toast_at(p, cx, 560.0 + dy);
     }
+}
+
+/// The shade behind the time in the player's top right corner, `text_w` wide as drawn: the same
+/// room on every side of the digits (their middle is 24 px under the text's top at size 40), the
+/// time's right end in line with the rest of the controls.
+fn clock_plate(text_w: f32) -> Rect {
+    const PAD: f32 = 20.0;
+    let h = 62.0;
+    Rect::new(1824.0 - text_w - PAD, 34.0 + 24.0 - h / 2.0, text_w + 2.0 * PAD, h)
 }
 
 /// The remote's number keys: 0..9 (SDL symbols / LG key codes 48..57).
