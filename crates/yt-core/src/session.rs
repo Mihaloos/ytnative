@@ -220,6 +220,11 @@ impl Session {
     pub fn resolve(&mut self, video_id: &str) -> Result<crate::streams::Resolved> {
         // A kids profile's token is refused by the clients that give streams: its videos are
         // resolved as signed out (they are ordinary videos).
+        if !self.signed_in() {
+            if let Some(r) = crate::ahead::take(video_id) {
+                return Ok(r);
+            }
+        }
         let bearer = if self.is_kids() { None } else { self.bearer()? };
         crate::streams::resolve_as(&self.api(), video_id, bearer.as_deref(), self.page_id.as_deref())
     }

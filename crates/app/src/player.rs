@@ -868,6 +868,7 @@ fn run(
     live: &dyn Fn() -> bool,
     gen: u64,
 ) -> anyhow::Result<bool> {
+    let asked = std::time::Instant::now();
     let resolved = {
         let mut g = session.lock().unwrap();
         crate::host::take_reset(&mut g);
@@ -898,6 +899,7 @@ fn run(
             r => r?,
         }
     };
+    crate::log(&format!("player: {video_id}: streams after {} ms", asked.elapsed().as_millis()));
     // Fast video start on engine A: it cannot move on to other URLs when the ring's are refused
     // (about half a minute in), only start the video again. So a video it will play is asked
     // from the TV client before it starts; the ring's answer stays if the TV client has none.

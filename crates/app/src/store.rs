@@ -469,6 +469,8 @@ pub struct Store {
     pub signed_in: bool,
     /// Watching as a guest: accounts are kept but none is in use (#79).
     pub guest: bool,
+    /// The little one's Home is in use (no account; `Settings::little_home`).
+    pub little: bool,
     /// The account in use is a YouTube Kids profile: what it cannot have (Library, the topic
     /// sections, subscribing, playlists, ...) is left out.
     pub kids: bool,
@@ -493,6 +495,11 @@ impl Store {
             return String::new();
         }
         self.accounts.iter().find(|a| a.current).map(|a| a.id.clone()).unwrap_or_default()
+    }
+
+    /// Whose Home this is, on a TV without accounts: the two children's have one each.
+    pub fn child_name(&self) -> Option<&'static str> {
+        (!self.signed_in && self.accounts.is_empty()).then_some(if self.little { "Little one" } else { "Older one" })
     }
 
     pub fn new(settings: Settings) -> Store {
@@ -1149,6 +1156,8 @@ impl<'a> Filter<'a> {
     }
 }
 
+/// The title of Home's row of the channels watched here.
+pub const CHANNELS_WATCHED: &str = "Channels you watch";
 /// The title of Home's row of videos like the ones watched here last (translated where it is drawn).
 pub const SIMILAR_TO_WATCHED: &str = "Similar to what you watched";
 /// The title of Home's own row of partly watched videos (translated where it is drawn).

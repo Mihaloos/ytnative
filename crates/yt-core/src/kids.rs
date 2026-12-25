@@ -10,15 +10,15 @@ use serde_json::{json, Value};
 const URL: &str = "https://www.youtubekids.com/youtubei/v1/browse?prettyPrint=false";
 const VERSION: &str = "2.20251120.00.00";
 
-fn context() -> Value {
+fn context(preschool: bool) -> Value {
     let hl = crate::innertube::content_language().unwrap_or_else(|| "en".into());
     let gl = crate::innertube::content_country().unwrap_or_else(|| "US".into());
     json!({ "client": { "clientName": "WEB_KIDS", "clientVersion": VERSION, "hl": hl, "gl": gl,
-        "kidsAppInfo": { "contentSettings": { "corpusPreference": "KIDS_CORPUS_PREFERENCE_YOUNGER", "kidsNoSearchMode": "YT_KIDS_NO_SEARCH_MODE_OFF" } } } })
+        "kidsAppInfo": { "contentSettings": { "corpusPreference": if preschool { "KIDS_CORPUS_PREFERENCE_PRESCHOOL" } else { "KIDS_CORPUS_PREFERENCE_YOUNGER" }, "kidsNoSearchMode": "YT_KIDS_NO_SEARCH_MODE_OFF" } } } })
 }
 
-fn browse(http: &reqwest::blocking::Client, params: Option<&str>) -> Result<Value> {
-    let mut body = json!({ "context": context(), "browseId": "FEkids_home" });
+fn browse(http: &reqwest::blocking::Client, params: Option<&str>, preschool: bool) -> Result<Value> {
+    let mut body = json!({ "context": context(preschool), "browseId": "FEkids_home" });
     if let Some(p) = params {
         body["params"] = json!(p);
     }
@@ -36,9 +36,9 @@ fn browse(http: &reqwest::blocking::Client, params: Option<&str>) -> Result<Valu
 }
 
 /// The home page: a shelf per category, the first from the home answer itself, the others asked
-/// with their category's params.
-pub fn home(http: &reqwest::blocking::Client) -> Result<Page> {
-    let r = browse(http, None)?;
+/// with their category's params. `preschool`: what YouTube Kids has for children up to 4.
+pub fn home(http: &reqwest::blocking::Client, preschool: bool) -> Result<Page> {
+    let r = browse(http, None, preschool)?;
     let anchors = r["contents"]["kidsHomeScreenRenderer"]["anchors"].as_array().cloned().unwrap_or_default();
     if anchors.is_empty() {
         return Err(anyhow!("kids: no categories"));
@@ -50,7 +50,7 @@ pub fn home(http: &reqwest::blocking::Client) -> Result<Page> {
             items(&a["content"])
         } else {
             let params = a["navigationEndpoint"]["browseEndpoint"]["params"].as_str().map(|p| p.replace("%3D", "="));
-            match browse(http, params.as_deref()) {
+            match browse(http, params.as_deref(), preschool) {
                 // The answer to a category's params has that category's anchor filled in.
                 Ok(c) => c["contents"]["kidsHomeScreenRenderer"]["anchors"]
                     .as_array()
@@ -156,8 +156,10 @@ mod tests {
     #[ignore]
     fn live_kids_home() {
         let http = crate::net::builder().build().unwrap();
-        let p = home(&http).unwrap();
-        eprintln!("{:?}", p.shelves.iter().map(|s| (&s.title, s.items.len())).collect::<Vec<_>>());
-        assert!(p.shelves.len() >= 2 && p.shelves.iter().all(|s| !s.items.is_empty()));
+        for preschool in [false, true] {
+            let p = home(&http, preschool).unwrap();
+            eprintln!("{:?}", p.shelves.iter().map(|s| (&s.title, s.items.len())).collect::<Vec<_>>());
+            assert!(p.shelves.len() >= 2 && p.shelves.iter().all(|s| !s.items.is_empty()));
+        }
     }
 }

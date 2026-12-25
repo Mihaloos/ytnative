@@ -612,6 +612,10 @@ pub struct Settings {
     pub device_checked: bool,
     /// The starting choices of this build ([`Settings::apply_own_defaults`]) already made.
     pub own_defaults: u32,
+    /// The little one's Home is the one in use (without an account; the red button switches).
+    pub little_home: bool,
+    /// YouTube's restricted mode for lists, search and suggestions.
+    pub restricted: bool,
     /// Every video starts as sound alone over a black screen (the player's options switch it per
     /// run; see `audio_only.rs`).
     pub audio_only: bool,
@@ -792,6 +796,8 @@ impl Default for Settings {
             settings_pin: String::new(),
             device_checked: false,
             own_defaults: 0,
+            little_home: false,
+            restricted: false,
             audio_only: false,
             video_details: false,
             live_chat: true,
@@ -891,17 +897,29 @@ pub fn pin_is_per_account(browse_id: &str) -> bool {
 
 /// Pinned pages per account (#71).
 /// Raised when [`Settings::apply_own_defaults`] gets a new choice to make.
-const OWN_DEFAULTS: u32 = 1;
+const OWN_DEFAULTS: u32 = 2;
 
 impl Settings {
     /// The starting choices of this build, made once, over settings saved by the original app
     /// too: Czech, videos that are not cut off partway, "Continue watching" on Home, and nothing
-    /// to click away at the start. A later change in Settings stays. True: something to save.
+    /// to click away at the start; since the second round, 1080p (quicker to start than 4K),
+    /// restricted mode, larger cards and the red button between the children's Homes. A later
+    /// change in Settings stays. True: something to save.
     pub fn apply_own_defaults(&mut self) -> bool {
         if self.own_defaults >= OWN_DEFAULTS {
             return false;
         }
-        self.own_defaults = OWN_DEFAULTS;
+        let made = std::mem::replace(&mut self.own_defaults, OWN_DEFAULTS);
+        self.max_height = self.max_height.min(1080);
+        self.min_height = self.min_height.min(self.max_height);
+        self.restricted = true;
+        self.card_columns = 3;
+        if self.color_keys[0] == "none" {
+            self.color_keys[0] = "switch child".into();
+        }
+        if made >= 1 {
+            return true;
+        }
         self.fast_start = false;
         self.continue_watching_home = true;
         self.show_whats_new = false;
@@ -1146,6 +1164,13 @@ mod tests {
         let mut s = Settings::from_json(Some(serde_json::json!({"ui_language": "sk"})));
         s.apply_own_defaults();
         assert_eq!(s.ui_language, "sk");
+        // The second round's choices, over a TV that made the first one's: those stay as changed since.
+        let mut s = Settings::from_json(Some(serde_json::json!({"own_defaults": 1, "fast_video_start": true, "max_height": 2160, "ui_language": "sk"})));
+        assert!(s.apply_own_defaults());
+        assert_eq!((s.max_height, s.restricted, s.card_columns, s.color_keys[0].as_str()), (1080, true, 3, "switch child"));
+        assert!(s.fast_start && s.ui_language == "sk");
+        s.max_height = 2160;
+        assert!(!s.apply_own_defaults() && s.max_height == 2160);
     }
 
     #[test]

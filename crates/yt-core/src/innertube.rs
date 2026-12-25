@@ -154,6 +154,21 @@ impl Client {
     }
 }
 
+/// YouTube's restricted mode (its own filter for unsuitable videos), without an account.
+static RESTRICTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_restricted(on: bool) {
+    RESTRICTED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Asks for restricted mode in the request `body` of `endpoint` when it is on. Not for "player":
+/// it decides what is offered, not whether a video already picked plays.
+fn restrict(body: &mut Value, endpoint: &str) {
+    if endpoint != "player" && RESTRICTED.load(std::sync::atomic::Ordering::Relaxed) {
+        body["context"]["user"]["enableSafetyMode"] = json!(true);
+    }
+}
+
 pub struct Api<'a> {
     pub http: &'a reqwest::blocking::Client,
     pub cfg: &'a TvConfig,
@@ -181,6 +196,7 @@ impl Api<'_> {
         if let Some(hl) = content_language().filter(|_| endpoint != "player") {
             body["context"]["client"]["hl"] = json!(hl);
         }
+        restrict(&mut body, endpoint);
         let mut req = self
             .http
             .post(format!("https://www.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false"))

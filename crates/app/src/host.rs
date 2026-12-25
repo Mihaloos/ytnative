@@ -267,6 +267,10 @@ pub enum UserAction {
 
 pub enum YtFx {
     Act(UserAction),
+    /// The other child's Home (on a TV without accounts).
+    SwitchChild,
+    /// This video plays next: its streams are made ready.
+    Prepare(String),
     LoadChannelInfo(String),
     LoadPlaylists(String),
     /// The list a video is being started from becomes the play queue (`play_queue`).
@@ -595,6 +599,8 @@ pub struct AppRig {
     /// Home's last load (app time, ms) and the screen that asked for it: back in front after
     /// [`HOME_STALE_MS`], Home loads again (SmartTube's `BrowsePresenter.refreshIfNeeded`).
     home_loaded: Option<(u32, MachineId)>,
+    /// The screen that asked for Home last ([`AppRig::switch_child`] loads it again for it).
+    home_asked: Option<MachineId>,
     /// Subscriptions loading on down to the remembered video: (its id, pages loaded for it).
     subs_restore: Option<(String, u32)>,
     next_req: u32,
@@ -783,6 +789,7 @@ impl AppRig {
         }
         crate::textin::set_wanted(settings.tv_keyboard);
         yt_core::streams::set_fast_start(settings.fast_start);
+        yt_core::innertube::set_restricted(settings.restricted);
         let store = Store::new(settings);
         let mut rig = AppRig {
             video_target: [0.0, 0.0, 1920.0, 1080.0],
@@ -815,6 +822,7 @@ impl AppRig {
             viewer: None,
             net_failed: Vec::new(),
             home_loaded: None,
+            home_asked: None,
             subs_restore: None,
             next_req: 0,
             refused: Vec::new(),
@@ -925,6 +933,9 @@ impl AppRig {
         let (list, current) = yt_core::accounts::list_and_current().unwrap_or_default();
         let id = current.as_ref().map_or("", |c| c.id.as_str());
         yt_core::bell_channels::set_account(id);
+        // Without accounts, the two children's Homes keep apart what each watched.
+        self.store.little = list.is_empty() && self.store.settings.little_home;
+        let id = if self.store.little { yt_core::memory::LITTLE } else { id };
         // What was watched on this TV is each account's own too (#88).
         if self.viewer.as_deref() != Some(id) {
             self.viewer = Some(id.to_string());
@@ -983,6 +994,41 @@ impl AppRig {
         crate::recommended::account_changed(self.now_ms);
     }
 
+    /// The other child's Home: its own videos to go on with, searches and suggestions. False: this
+    /// TV has accounts, which keep these apart.
+    pub fn switch_child(&mut self) -> bool {
+        if self.store.child_name().is_none() {
+            return false;
+        }
+        self.store.settings.little_home = !self.store.settings.little_home;
+        self.save_settings();
+        self.account_changed();
+        crate::log(&format!("home: the {} one's", if self.store.little { "little" } else { "older" }));
+        if let Some(from) = self.home_asked {
+            self.load_feed(from, FeedKey::Section(Section::Home));
+        }
+        self.store.toast(crate::i18n::tr(self.store.child_name().unwrap_or_default()).to_string(), self.now_ms);
+        true
+    }
+
+    /// Loads `key`'s first page for the screen `from` (nothing while it is loading).
+    fn load_feed(&mut self, from: MachineId, key: FeedKey) {
+        if self.store.feed(&key).is_some_and(|f| f.loading) {
+            return;
+        }
+        self.store.mark_loading(&key);
+        let epoch = self.feeds_epoch;
+        if key == FeedKey::Section(Section::Home) {
+            self.home_asked = Some(from);
+            self.fetch_continue_history(from);
+            if !self.store.signed_in && self.store.cards(&key).is_empty() {
+                let little = self.store.little;
+                self.spawn(from, "kept home", move |_| Work::KeptHome { epoch, page: kept_home(little).unwrap_or_default() });
+            }
+        }
+        self.spawn(from, "feed", move |s| load_page(s, epoch, &key, None));
+    }
+
     /// A backup was restored over the app's files: what the app holds of them in memory is read
     /// again, so the next save (a setting changed, a video's position) writes the restored
     /// content back, not what was there before it. The restart the message asks for does the
@@ -990,6 +1036,7 @@ impl AppRig {
     fn reload_restored(&mut self) {
         self.store.settings = Settings::load();
         yt_core::streams::set_fast_start(self.store.settings.fast_start);
+        yt_core::innertube::set_restricted(self.store.settings.restricted);
         // A channel's own subtitle choice in force goes with the settings it was laid over.
         self.subs_global = None;
         self.store.local = yt_core::local_playlists::Store::load();
@@ -3810,17 +3857,21 @@ fn local_history() -> yt_core::model::Page {
     yt_core::model::Page { shelves: vec![yt_core::model::Shelf { items, ..Default::default() }], ..Default::default() }
 }
 
-/// Where the last Home of a viewer without an account is kept.
-fn kept_home_path() -> std::path::PathBuf {
-    yt_core::paths::data_file("home_page.json")
+/// Where the last Home of a viewer without an account is kept, the `little` one's apart.
+fn kept_home_path(little: bool) -> std::path::PathBuf {
+    yt_core::paths::data_file(if little { "home_page_little.json" } else { "home_page.json" })
 }
 
-fn kept_home() -> Option<yt_core::model::Page> {
-    serde_json::from_slice(&std::fs::read(kept_home_path()).ok()?).ok()
+fn kept_home(little: bool) -> Option<yt_core::model::Page> {
+    serde_json::from_slice(&std::fs::read(kept_home_path(little)).ok()?).ok()
 }
 
 /// Keeps Home for the next start: its cards only (tokens and card menus go stale).
-fn keep_home(page: &yt_core::model::Page) {
+/// Not when the other child took over while it loaded: it may be of both.
+fn keep_home(page: &yt_core::model::Page, little: bool) {
+    if page.item_count() == 0 || yt_core::memory::little() != little {
+        return;
+    }
     let mut kept = yt_core::model::Page { shelves: page.shelves.clone(), ..Default::default() };
     for s in kept.shelves.iter_mut() {
         s.continuation = None;
@@ -3828,7 +3879,7 @@ fn keep_home(page: &yt_core::model::Page) {
             it.menu.clear();
         }
     }
-    let saved = serde_json::to_vec(&kept).map_err(anyhow::Error::from).and_then(|b| yt_core::fsutil::write_atomic(&kept_home_path(), &b));
+    let saved = serde_json::to_vec(&kept).map_err(anyhow::Error::from).and_then(|b| yt_core::fsutil::write_atomic(&kept_home_path(little), &b));
     if let Err(e) = saved {
         crate::log(&format!("home: not kept for the next start: {e:#}"));
     }
@@ -3852,31 +3903,87 @@ fn mixed(lists: &[Vec<yt_core::model::Item>], skip: &std::collections::HashSet<S
     out
 }
 
+/// How many of the last searches get a row on Home, and its length.
+const SEARCHED_ROWS: usize = 3;
+const SEARCHED_MAX: usize = 20;
+
+/// A row for each of the last searches with what it finds now: a favourite topic, searched once,
+/// stays on Home.
+fn searched_rows(session: &Mutex<Option<yt_core::session::Session>>) -> Vec<yt_core::model::Shelf> {
+    use yt_core::model::{ItemKind, Shelf};
+    let mut rows = Vec::new();
+    for q in yt_core::search_history::SearchHistory::load().list().iter().take(SEARCHED_ROWS) {
+        match with_session(session, |s| s.search(q, None)) {
+            Ok(p) => {
+                let videos = p.shelves.into_iter().flat_map(|s| s.items).filter(|it| it.kind == ItemKind::Video);
+                rows.push(Shelf { title: q.clone(), items: videos.take(SEARCHED_MAX).collect(), ..Default::default() });
+            }
+            // (Not the words: what was searched does not belong in the log.)
+            Err(e) => crate::log(&format!("home: a search row: {e:#}")),
+        }
+    }
+    rows.retain(|r| !r.items.is_empty());
+    rows
+}
+
+/// The channels subscribed to on this TV, then those of the videos watched last.
+fn channels_row(watched: Vec<yt_core::channel_groups::ChannelRef>) -> yt_core::model::Shelf {
+    use yt_core::model::{Endpoint, Item, ItemKind, Shelf};
+    let mut seen = std::collections::HashSet::new();
+    let items = yt_core::local_subs::channels()
+        .into_iter()
+        .chain(watched)
+        .filter(|c| c.id.starts_with("UC") && !c.title.trim().is_empty() && seen.insert(c.id.clone()))
+        .map(|c| Item {
+            kind: ItemKind::Channel,
+            title: c.title,
+            thumbnail: c.icon,
+            endpoint: Some(Endpoint::Browse { browse_id: c.id.clone(), params: None }),
+            id: c.id,
+            ..Default::default()
+        })
+        .collect();
+    Shelf { title: crate::store::CHANNELS_WATCHED.into(), items, ..Default::default() }
+}
+
+/// The little one's Home: the topics searched on it, then YouTube Kids' page for preschoolers.
+fn little_home(session: &Mutex<Option<yt_core::session::Session>>, http: &reqwest::blocking::Client) -> anyhow::Result<yt_core::model::Page> {
+    let mut page = yt_core::kids::home(http, true)?;
+    page.shelves.splice(0..0, searched_rows(session));
+    keep_home(&page, true);
+    Ok(page)
+}
+
 /// Signed out, Home: first the videos YouTube suggests next to the ones watched here last, then
-/// YouTube's own page. With neither, what was watched here: once something was played, Home is
+/// a row for each of the last searches, the channels, and YouTube's own page. With neither, what was watched here: once something was played, Home is
 /// never empty. The session's lock is let go between the requests (a video about to start waits
 /// for it).
 fn signed_out_home(session: &Mutex<Option<yt_core::session::Session>>, mut page: yt_core::model::Page) -> yt_core::model::Page {
     use yt_core::model::Shelf;
     let watched = yt_core::memory::PlayerMemory::load().history();
-    let mut lists = Vec::new();
+    let (mut lists, mut channels) = (Vec::new(), Vec::new());
     for v in watched.iter().take(SIMILAR_FROM) {
         match with_session(session, |s| s.watch(&v.id, None)) {
-            Ok(w) => lists.push(w.suggestions.into_iter().flat_map(|s| s.items).collect()),
+            Ok(w) => {
+                channels.push(yt_core::channel_groups::ChannelRef { id: w.channel_id, title: w.channel_name, icon: w.channel_avatar });
+                lists.push(w.suggestions.into_iter().flat_map(|s| s.items).collect())
+            }
             Err(e) => crate::log(&format!("home: no suggestions for {}: {e:#}", v.id)),
         }
     }
     let skip = watched.iter().take(SIMILAR_FROM).chain(watched.iter().filter(|v| v.progress == Some(100))).map(|v| v.id.clone()).collect();
     let similar = mixed(&lists, &skip);
     crate::log(&format!("home: {} cards from YouTube, {} similar to what was watched here", page.item_count(), similar.len()));
-    if !similar.is_empty() {
-        page.shelves.insert(0, Shelf { title: crate::store::SIMILAR_TO_WATCHED.into(), items: similar, ..Default::default() });
+    let mut own = vec![Shelf { title: crate::store::SIMILAR_TO_WATCHED.into(), items: similar, ..Default::default() }];
+    own.extend(searched_rows(session));
+    own.push(channels_row(channels));
+    own.retain(|r| !r.items.is_empty());
+    if !own.is_empty() {
+        page.shelves.splice(0..0, own);
     } else if page.item_count() == 0 && !watched.is_empty() {
         page.shelves = vec![Shelf { title: "History".into(), items: watched, ..Default::default() }];
     }
-    if page.item_count() > 0 {
-        keep_home(&page);
-    }
+    keep_home(&page, false);
     page
 }
 
@@ -3895,7 +4002,8 @@ fn local_subscriptions(http: &reqwest::blocking::Client) -> anyhow::Result<yt_co
 /// session, whose lock a video about to start waits for. None: not one of them.
 fn load_public_page(session: &Mutex<Option<yt_core::session::Session>>, key: &FeedKey, first: bool) -> Option<anyhow::Result<yt_core::model::Page>> {
     let kids = *key == FeedKey::Section(Section::Kids);
-    if !kids && !(first && matches!(key, FeedKey::Group(_) | FeedKey::Section(Section::Subscriptions | Section::Notifications))) {
+    let little = first && *key == FeedKey::Section(Section::Home) && yt_core::memory::little();
+    if !kids && !little && !(first && matches!(key, FeedKey::Group(_) | FeedKey::Section(Section::Subscriptions | Section::Notifications))) {
         return None;
     }
     let (http, signed_in) = match with_session(session, |s| Ok((s.http.clone(), s.signed_in()))) {
@@ -3903,7 +4011,8 @@ fn load_public_page(session: &Mutex<Option<yt_core::session::Session>>, key: &Fe
         Err(e) => return Some(Err(e)),
     };
     match key {
-        FeedKey::Section(Section::Kids) => Some(yt_core::kids::home(&http)),
+        FeedKey::Section(Section::Kids) => Some(yt_core::kids::home(&http, false)),
+        FeedKey::Section(Section::Home) if little => Some(little_home(session, &http)),
         FeedKey::Group(id) => Some((|| {
             let store = yt_core::channel_groups::Store::load();
             let g = store.get(id).ok_or_else(|| anyhow::anyhow!("this group no longer exists"))?;
@@ -3921,6 +4030,7 @@ fn load_public_page(session: &Mutex<Option<yt_core::session::Session>>, key: &Fe
 }
 
 fn load_page(session: &Mutex<Option<yt_core::session::Session>>, epoch: u64, key: &FeedKey, continuation: Option<String>) -> Work {
+    let little = yt_core::memory::little();
     let r = load_public_page(session, key, continuation.is_none()).unwrap_or_else(|| with_session(session, |s| match (&continuation, key) {
         // A YouTube Kids profile: the channel's page as YouTube Kids shows it (the sorted lists
         // come from the web client, unfiltered).
@@ -3953,7 +4063,7 @@ fn load_page(session: &Mutex<Option<yt_core::session::Session>>, epoch: u64, key
         (None, FeedKey::Group(_)) => Ok(Default::default()),
     }));
     let home = continuation.is_none() && *key == FeedKey::Section(Section::Home);
-    let r = r.map(|page| match home && with_session(session, |s| Ok(!s.signed_in())).unwrap_or(false) {
+    let r = r.map(|page| match home && !little && with_session(session, |s| Ok(!s.signed_in())).unwrap_or(false) {
         true => signed_out_home(session, page),
         false => page,
     });
@@ -4003,6 +4113,15 @@ impl Rig<YtHost> for AppRig {
     fn timer(&mut self, _o: MachineId, _id: TimerId, _p: &CxParts<u32>, _fx: &mut Effects<'_, YtHost>) {}
     fn app_fx(&mut self, from: MachineId, fx: YtFx, _p: &CxParts<u32>, _out: &mut Effects<'_, YtHost>) {
         match fx {
+            YtFx::SwitchChild => {
+                self.switch_child();
+                _out.invalidate(plx_machine::present::Provenance::Lifecycle);
+            }
+            YtFx::Prepare(v) => {
+                if !self.store.signed_in && !self.store.settings.fast_start {
+                    crate::ahead::prepare(&self.session, &v);
+                }
+            }
             YtFx::FeedOpened(key) => self.store.search_opened(&key),
             YtFx::FeedClosed(key) => self.store.search_closed(&key),
             YtFx::Load(key @ FeedKey::Local(_)) => {
@@ -4016,19 +4135,7 @@ impl Rig<YtHost> for AppRig {
                 _out.invalidate(plx_machine::present::Provenance::Lifecycle);
             }
             YtFx::Load(key) => {
-                if self.store.feed(&key).is_some_and(|f| f.loading) {
-                    return;
-                }
-                self.store.mark_loading(&key);
-                if key == FeedKey::Section(Section::Home) {
-                    self.fetch_continue_history(from);
-                    if !self.store.signed_in && self.store.cards(&key).is_empty() {
-                        let epoch = self.feeds_epoch;
-                        self.spawn(from, "kept home", move |_| Work::KeptHome { epoch, page: kept_home().unwrap_or_default() });
-                    }
-                }
-                let epoch = self.feeds_epoch;
-                self.spawn(from, "feed", move |s| load_page(s, epoch, &key, None));
+                self.load_feed(from, key);
             }
             YtFx::MoreShelf { key, row } => self.more_shelf(from, key, row),
             YtFx::More(key) => {
@@ -4255,6 +4362,7 @@ impl Rig<YtHost> for AppRig {
                 f(&mut self.store.settings);
                 self.save_settings();
                 yt_core::streams::set_fast_start(self.store.settings.fast_start);
+                yt_core::innertube::set_restricted(self.store.settings.restricted);
                 // "The TV Home row shows" changed: the cards on the TV's home are the old feed's
                 // still; they go and the new feed's come at once (the next frame tick publishes).
                 if self.store.settings.home_row_source != home_row_source {
@@ -4498,7 +4606,14 @@ impl Rig<YtHost> for AppRig {
                     self.play_next_changed();
                 }
             }
-            YtFx::SetQueue(q) => self.set_queue(from, q),
+            YtFx::SetQueue(mut q) => {
+                // The little one's row plays on like a playlist, not to whatever YouTube picks.
+                if self.store.little && !q.playlist && !q.shorts {
+                    q.playlist = true;
+                    q.title = crate::i18n::tr("Little one").to_string();
+                }
+                self.set_queue(from, q)
+            }
             YtFx::ShufflePlaylist { playlist_id, title, rand } => {
                 // A second press while the first is on its way waits for it.
                 if self.shuffle_pending.as_ref().is_some_and(|(_, p, _)| *p == playlist_id) {

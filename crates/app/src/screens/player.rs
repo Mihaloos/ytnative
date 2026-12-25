@@ -503,7 +503,9 @@ pub(crate) fn end_action(store: &crate::store::Store, player: &crate::host::Play
 pub(crate) fn end_of_video(store: &crate::store::Store, player: &crate::host::PlayerView, current: &str, now_ms: u32) -> crate::next_up::EndAction {
     let s = &store.settings;
     let loop_short = s.loop_shorts && store.play_queue.as_ref().is_some_and(|q| q.shorts && q.contains(current));
-    end_action(store, player, current, s.playback_mode, loop_short, now_ms)
+    // The little one's row goes round and round: nobody has to pick the next video.
+    let round = store.little && s.playback_mode == PlaybackMode::PlayNext && in_a_list(store, current);
+    end_action(store, player, current, if round { PlaybackMode::ListRepeat } else { s.playback_mode }, loop_short, now_ms)
 }
 
 /// Next, pressed during `current` (the player's button or a phone's): "Play next" first; in a
@@ -624,6 +626,9 @@ impl PlayerScreen {
             self.osd_sel = None;
             self.sugg_kind = RowKind::Suggestions;
             self.sugg_sel = Some(0);
+        }
+        if let Some(crate::next_up::EndAction::Go(v, _)) = &next {
+            fx.push(Fx::App(YtFx::Prepare(v.clone())));
         }
         self.next_at = next.map(|a| (cx.views.now_ms.wrapping_add(NEXT_AFTER_MS), a));
         self.show_hud(cx, fx);

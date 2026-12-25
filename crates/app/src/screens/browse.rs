@@ -391,6 +391,8 @@ impl BrowseScreen {
                     YtArg::Settings(crate::host::SettingsPage::Root)
                 })));
             }
+            // Without accounts it is the children's switch (signing in stays in Settings).
+            NavItem::Account if cx.views.store.child_name().is_some() => fx.push(Fx::App(YtFx::SwitchChild)),
             NavItem::Account => {
                 let store = &cx.views.store;
                 fx.push(Fx::Nav(NavOp::Push(match (store.signed_in, store.accounts.len()) {
@@ -640,6 +642,10 @@ impl Machine<YtHost> for BrowseScreen {
             }
             ScreenEvent::Async(_, YtMsg::Loaded(_) | YtMsg::Failed(..) | YtMsg::SignIn) => {
                 self.leave_missing_section(cx, fx);
+                // The other child's lists: the one on screen went with the first one's.
+                if cx.views.store.feed(&self.key()).is_none() {
+                    fx.push(Fx::App(YtFx::Load(self.key())));
+                }
                 fx.invalidate(plx_machine::present::Provenance::Lifecycle);
             }
             // Moving through the sidebar with the keys switches to the section the focus rests on
@@ -945,7 +951,13 @@ impl Screen<YtHost> for BrowseScreen {
         match &self.shown {
             // A channel's or playlist's own name, as on its page.
             Some((_, title)) => ui::text_raw(p, title, LEFT, 30.0, 44, ui::WHITE, ui::ALIGN_LEFT, true),
-            None => ui::text(p, &self.section.name(&cx.views.store.settings), LEFT, 30.0, 44, ui::WHITE, ui::ALIGN_LEFT, true),
+            None => {
+                let name = self.section.name(&cx.views.store.settings);
+                match cx.views.store.child_name() {
+                    Some(c) => ui::text_raw(p, &format!("{} \u{2013} {}", crate::i18n::tr(&name), crate::i18n::tr(c)), LEFT, 30.0, 44, ui::WHITE, ui::ALIGN_LEFT, true),
+                    None => ui::text(p, &name, LEFT, 30.0, 44, ui::WHITE, ui::ALIGN_LEFT, true),
+                }
+            }
         };
         if cx.views.store.settings.clock_on_pages {
             common::clock_block(p, cx, 1824.0, 22.0);
@@ -989,7 +1001,8 @@ impl Screen<YtHost> for BrowseScreen {
                         (Some(a), true) if !a.trim().is_empty() => Row::new(a.clone()).raw(),
                         (_, true) => Row::new("Account"),
                         _ if cx.views.store.guest => Row::new("Guest"),
-                        _ => Row::new("Sign in"),
+                        _ if cx.views.store.little => Row::new("To the older one's videos"),
+                        _ => Row::new("To the little one's videos"),
                     }
                     .icon(K::User)
                     // The account's picture in the icon's place.

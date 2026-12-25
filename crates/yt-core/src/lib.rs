@@ -1,6 +1,7 @@
 //! yt-core: the YouTube engine shared by the PC CLI and the TV app.
 pub mod accounts;
 pub mod actions;
+pub mod ahead;
 pub mod auth;
 pub mod backup;
 pub mod bell_channels;

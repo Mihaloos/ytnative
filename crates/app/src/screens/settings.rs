@@ -157,7 +157,7 @@ fn label_of(it: &Item, s: &Settings) -> Option<&'static str> {
 /// The next action for a colour button. "mini player" is offered only where there is one (`mini`:
 /// the setting is on and the TV can place the picture).
 fn cycle_key(k: &mut String, d: i32, mini: bool) {
-    const A: &[&str] = &["none", "search", "settings", "accounts", "subtitles", "speed", "comments", "video info", "chapters", "screen off", "mini player"];
+    const A: &[&str] = &["none", "search", "settings", "accounts", "subtitles", "speed", "comments", "video info", "chapters", "screen off", "switch child", "mini player"];
     let n = (A.len() - usize::from(!mini)) as i32;
     let i = A[..n as usize].iter().position(|x| *x == k).unwrap_or(0) as i32;
     *k = A[((i + d).rem_euclid(n)) as usize].into();
@@ -493,6 +493,7 @@ fn all_items(page: SettingsPage, s: &Settings) -> Vec<Item> {
             Opt("Search history", |s| on_off(s.search_history), |s, _| s.search_history = !s.search_history),
             Action("Clear search history", |fx| fx.push(Fx::App(YtFx::Act(crate::host::UserAction::ClearSearchHistory)))),
             Action("Import channel groups from USB", |fx| fx.push(Fx::App(YtFx::Act(crate::host::UserAction::ImportGroups)))),
+            Opt("Restricted mode (YouTube hides unsuitable videos)", |s| on_off(s.restricted), |s, _| s.restricted = !s.restricted),
             Opt("Child mode (no search, no comments)", |s| on_off(s.child_mode), |s, _| s.child_mode = !s.child_mode),
             Action("Set settings PIN", |fx| fx.push(Fx::Nav(NavOp::Push(YtArg::Pin(crate::host::PinPurpose::Set))))),
             Opt("Settings PIN", |s| (if s.settings_pin.is_empty() { "Off" } else { "On" }).into(), |s, _| s.settings_pin.clear()),

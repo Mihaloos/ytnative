@@ -221,6 +221,11 @@ pub fn begin_draw() {
     DRAWN.with(|d| *d.borrow_mut() = None);
 }
 
+/// The focused card's video, as the last page draw showed it.
+pub fn focused() -> Option<String> {
+    DRAWN.with(|d| d.borrow().as_ref().map(|t| t.video_id.clone()))
+}
+
 /// Card drawing (`ui::CardsSrc::overlay`): the focused card at `screen` (its thumbnail on the
 /// canvas, popped) inside `clip`. Only a whole thumbnail below the title band can preview.
 pub fn note_focused(card: &Card, screen: Rect, clip: Rect) {

@@ -3,6 +3,7 @@
 //! Boot and frame loop follow plx-native's `app/boot.rs` + `app/run.rs` (GPL-3.0-or-later):
 //! SDL + GLES2 window, transparent UI plane over the video plane, the plx_ui dispatcher.
 
+mod ahead;
 mod ai_channels;
 mod audio_only;
 mod ambient;
@@ -933,6 +934,10 @@ fn main() {
                     Some(Link::Search(_)) if rig.store.settings.child_mode => log("launch: search refused (child mode)"),
                     Some(Link::Search(q)) => {
                         log("launch: search");
+                        // Said into the remote: kept like a typed one, so Home gets its row.
+                        if rig.store.settings.search_history {
+                            let _ = yt_core::search_history::record(&q);
+                        }
                         d.request(MachineId::Nav, NavOp::Push(YtArg::Feed(store::FeedKey::Search { query: q, params: None })));
                     }
                     None => {}
@@ -1117,6 +1122,10 @@ fn main() {
                 },
                 now,
             );
+            // The video of the card the focus rests on is made ready before OK is pressed.
+            let on_list = matches!(d.top_screen().map(|s| s.name()), Some("browse" | "feed")) && !ui::sidebar_shown() && !ui::menu_open();
+            let still = foreground && !blanked && !rig.player.active();
+            ahead::frame(&rig.session, on_list && still && !rig.store.signed_in && !rig.store.settings.fast_start, now);
             plx_ui::tex::note_queued(&mut d.budget);
 
             let present = foreground && !blanked && (r.presented || had_input || input_echo > 0 || ui::take_animating() || plx_machine::idle::should_present(now) || plx_ui::tex::has_pending());
@@ -1491,6 +1500,18 @@ fn color_key(act: &str, rig: &mut AppRig, d: &mut Dispatcher<YtHost>) {
                 MachineId::Nav,
                 NavOp::Push(if locked { YtArg::Pin(host::PinPurpose::OpenSettings) } else { YtArg::Settings(host::SettingsPage::Root) }),
             );
+        }
+        "switch child" => {
+            if rig.switch_child() {
+                rig.close_player = false; // all pages close, down to Home
+                for (entry, _) in d.surfaces_up().into_iter().rev() {
+                    d.request(MachineId::Nav, NavOp::Dismiss(entry));
+                }
+                let pages = d.pages();
+                if pages.len() > 1 {
+                    d.request(MachineId::Nav, NavOp::PopTo(pages[0].0));
+                }
+            }
         }
         "accounts" if close_pages(d, &["accounts"]) => {}
         "accounts" => {

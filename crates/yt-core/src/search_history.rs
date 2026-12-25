@@ -18,13 +18,18 @@ pub struct SearchHistory {
     path: Option<PathBuf>,
 }
 
+/// The list of whoever watches: the little one has a list apart.
+fn own_file() -> PathBuf {
+    crate::paths::data_file(if crate::memory::little() { "search_history_little.json" } else { FILE_NAME })
+}
+
 fn normalize(q: &str) -> String {
     q.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 impl SearchHistory {
     pub fn load() -> Self {
-        Self::load_from(&crate::paths::data_file(FILE_NAME))
+        Self::load_from(&own_file())
     }
 
     pub fn load_from(path: &Path) -> Self {
@@ -35,7 +40,7 @@ impl SearchHistory {
     }
 
     pub fn save(&self) -> Result<()> {
-        let path = self.path.clone().unwrap_or_else(|| crate::paths::data_file(FILE_NAME));
+        let path = self.path.clone().unwrap_or_else(own_file);
         crate::fsutil::save_json(&path, self)
     }
 

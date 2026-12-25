@@ -146,6 +146,15 @@ struct Away {
 /// Who watches ([`set_viewer`]), and whether nobody else does on this TV.
 static VIEWER: Mutex<Option<(String, bool)>> = Mutex::new(None);
 
+/// The viewer id of the second Home, for the little one (this TV has no accounts; the first
+/// Home's viewer is the empty id).
+pub const LITTLE: &str = "little-one";
+
+/// The little one's Home is in use.
+pub fn little() -> bool {
+    VIEWER.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(id, _)| id == LITTLE)
+}
+
 /// The account in use from now on (`id` empty: none, or a guest): [`PlayerMemory::load`] gives its
 /// positions and cards. `alone`: no other account is on this TV. Saves when the file was another
 /// viewer's.

@@ -260,6 +260,9 @@ impl Player {
             return Ok(Default::default());
         }
         let input = json!({ "type": "preprocessed", "preprocessed_player": self.preprocessed, "requests": requests });
+        // One at a time: a video prepared ahead and one started meanwhile would need the memory twice.
+        static SOLVING: Mutex<()> = Mutex::new(());
+        let _one = SOLVING.lock().unwrap_or_else(|p| p.into_inner());
         let out = run_solver(&input, SOLVE_TIMEOUT_SECS)?;
         let mut answers = [HashMap::new(), HashMap::new()];
         let kinds: Vec<usize> = [(!n.is_empty()).then_some(0), (!sig.is_empty()).then_some(1)].into_iter().flatten().collect();
