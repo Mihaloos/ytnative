@@ -479,7 +479,7 @@ fn main() {
                                 log(&format!("textin: {n} characters, keyboard {}", if kb.away() { "off screen" } else { "up" }));
                             }
                             inputs.push(input::text(plx_machine::machine::TextEdit::Commit(t.into()), tick));
-                            spoken |= kb.away();
+                            spoken |= kb.spoken(n, now);
                         }
                     }
                     sdl::SDL_MOUSEMOTION => {

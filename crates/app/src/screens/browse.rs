@@ -73,22 +73,44 @@ const SPACER: usize = usize::MAX;
 /// Room above the first row (the page title).
 const ROWS_TOP: f32 = 110.0;
 
-/// Home's quick search, beside the page title: the search button, then the last searches. It is
+/// Home's quick search, beside the page title: the search button, the microphone, then the last
+/// searches. It is
 /// above the first row, so it takes no room from the videos, and scrolls away with the page.
 const BAR_BASE: u32 = 0x3000_0000;
 const BAR_X: f32 = 560.0;
 const BAR_Y: f32 = 22.0;
 const BAR_H: f32 = 68.0;
 const BAR_GAP: f32 = 16.0;
-/// The widths of the search button and of a past search.
-const BAR_SEARCH_W: f32 = 300.0;
+/// The widths of the search button, the microphone and a past search.
+const BAR_SEARCH_W: f32 = 240.0;
+const BAR_MIC_W: f32 = 104.0;
 const BAR_PAST_W: f32 = 270.0;
 const BAR_PAST_MAX: usize = 3;
 
+/// What element `n` of the quick search is.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum BarItem {
+    Search,
+    Mic,
+    Past(usize),
+}
+
+fn bar_item(n: usize) -> BarItem {
+    match n {
+        0 => BarItem::Search,
+        1 => BarItem::Mic,
+        _ => BarItem::Past(n - 2),
+    }
+}
+
 /// Element `n` of the quick search, the page's top edge being at `top`.
 fn bar_rect(n: usize, top: f32) -> Rect {
-    let past = n.saturating_sub(1) as f32;
-    let (x, w) = if n == 0 { (BAR_X, BAR_SEARCH_W) } else { (BAR_X + BAR_SEARCH_W + BAR_GAP + past * (BAR_PAST_W + BAR_GAP), BAR_PAST_W) };
+    let mic = BAR_X + BAR_SEARCH_W + BAR_GAP;
+    let (x, w) = match bar_item(n) {
+        BarItem::Search => (BAR_X, BAR_SEARCH_W),
+        BarItem::Mic => (mic, BAR_MIC_W),
+        BarItem::Past(i) => (mic + BAR_MIC_W + BAR_GAP + i as f32 * (BAR_PAST_W + BAR_GAP), BAR_PAST_W),
+    };
     Rect::new(x, top + BAR_Y, w, BAR_H)
 }
 
@@ -125,7 +147,7 @@ impl StackPage<YtHost> for Rows {
     }
     // The quick search: the button and the past searches side by side.
     fn plain_len(&self, k: usize) -> usize {
-        self.bar.as_ref().filter(|_| k == SPACER).map_or(0, |past| 1 + past.len())
+        self.bar.as_ref().filter(|_| k == SPACER).map_or(0, |past| 2 + past.len())
     }
     fn plain_elem(&self, k: usize, n: usize) -> Option<u32> {
         (n < self.plain_len(k)).then_some(BAR_BASE + n as u32)
@@ -348,14 +370,20 @@ impl BrowseScreen {
         }
         let p = f.painter;
         let at = f.cx.focus.current.filter(|k| k.entry == self.entry).map(|k| k.elem);
-        for n in 0..=past.len() {
+        for n in 0..2 + past.len() {
             let r = bar_rect(n, top);
             let on = at == Some(BAR_BASE + n as u32);
             let ink = if on { [0.09, 0.09, 0.11, 1.0] } else { ui::WHITE };
             ui::fill(p, r, BAR_H / 2.0, if on { [0.94, 0.94, 0.96, 1.0] } else { [1.0, 1.0, 1.0, 0.12] });
-            let kind = if n == 0 { ui::icon::Kind::Search } else { ui::icon::Kind::History };
+            let (kind, label) = match bar_item(n) {
+                BarItem::Search => (ui::icon::Kind::Search, crate::i18n::tr("Search")),
+                BarItem::Mic => {
+                    ui::icon::draw(p, ui::icon::Kind::Mic, Rect::new(r.x + (r.w - 40.0) / 2.0, r.y + 14.0, 40.0, 40.0), ink, false);
+                    continue;
+                }
+                BarItem::Past(i) => (ui::icon::Kind::History, past[i].as_str()),
+            };
             ui::icon::draw(p, kind, Rect::new(r.x + 22.0, r.y + 18.0, 32.0, 32.0), ink, false);
-            let label = if n == 0 { crate::i18n::tr("Search") } else { past[n - 1].as_str() };
             ui::text_cut(p, f.measure, label, r.x + 68.0, r.y + 15.0, r.w - 92.0, 28, ink, ui::ALIGN_LEFT, true);
         }
     }
@@ -791,16 +819,18 @@ impl Machine<YtHost> for BrowseScreen {
                 return Handled::Yes;
             }
             ScreenEvent::Activate(e) if (BAR_BASE..NAV_BASE).contains(e) => {
-                let past = self.rows.bar.as_ref().and_then(|b| b.get((*e - BAR_BASE).checked_sub(1)? as usize)).cloned();
-                match past {
-                    Some(q) => {
+                let to = match bar_item((*e - BAR_BASE) as usize) {
+                    BarItem::Search => YtArg::Search,
+                    BarItem::Mic => YtArg::SearchVoice,
+                    BarItem::Past(i) => {
+                        let Some(q) = self.rows.bar.as_ref().and_then(|b| b.get(i)).cloned() else { return Handled::Yes };
                         if cx.views.store.settings.search_history {
                             let _ = yt_core::search_history::record(&q);
                         }
-                        fx.push(Fx::Nav(NavOp::Push(YtArg::Feed(FeedKey::Search { query: q, params: None }))));
+                        YtArg::Feed(FeedKey::Search { query: q, params: None })
                     }
-                    None => fx.push(Fx::Nav(NavOp::Push(YtArg::Search))),
-                }
+                };
+                fx.push(Fx::Nav(NavOp::Push(to)));
                 return Handled::Yes;
             }
             ScreenEvent::Activate(e) if *e >= NAV_BASE => {
@@ -1142,14 +1172,15 @@ mod tests {
     fn the_quick_search_fits_above_the_rows() {
         let rows = Rows { key: FeedKey::Section(Section::Home), bar: Some(vec!["a".into(), "b".into(), "c".into()]) };
         let n = StackPage::<YtHost>::plain_len(&rows, SPACER);
-        assert_eq!(n, 1 + BAR_PAST_MAX);
+        assert_eq!(n, 2 + BAR_PAST_MAX);
+        assert_eq!((bar_item(0), bar_item(1), bar_item(2)), (BarItem::Search, BarItem::Mic, BarItem::Past(0)));
         for i in 0..n {
             let r = bar_rect(i, 0.0);
             assert!(r.x >= BAR_X && r.x + r.w <= 1920.0 - LEFT && r.y + r.h <= ROWS_TOP, "{i}");
             assert!(i == 0 || r.x >= bar_rect(i - 1, 0.0).x + bar_rect(i - 1, 0.0).w + BAR_GAP - 0.1, "{i}");
         }
         let step = |at, dir| StackPage::<YtHost>::plain_step(&rows, SPACER, at, dir);
-        assert_eq!((step(0, Dir::Right), step(3, Dir::Right), step(1, Dir::Left)), (Some(1), Some(3), Some(0)));
+        assert_eq!((step(0, Dir::Right), step(4, Dir::Right), step(1, Dir::Left)), (Some(1), Some(4), Some(0)));
         assert_eq!((step(0, Dir::Left), step(0, Dir::Down)), (None, None), "the sidebar, the first row");
         // Not over the shelves, nor where there is no search.
         assert_eq!(StackPage::<YtHost>::plain_len(&rows, 0), 0);

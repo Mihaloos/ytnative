@@ -190,6 +190,9 @@ pub struct SearchScreen {
     entry: EntryId,
     /// Set when the keyboard types a name instead of a search.
     naming: Option<NamePurpose>,
+    /// Opened to be spoken to. (The TV starts listening only from its keyboard's or the remote's
+    /// microphone: an app may not ask it to.)
+    voice: bool,
     /// The letters are typed as capitals.
     upper: bool,
     /// The set of letters shown.
@@ -213,6 +216,7 @@ impl SearchScreen {
         SearchScreen {
             entry,
             naming: None,
+            voice: false,
             upper: false,
             layout: Layout::Latin,
             cursor: None,
@@ -222,6 +226,9 @@ impl SearchScreen {
             sug: VList { entry, group: G_SUG, base: SUG_BASE, rect: Rect::new(1000.0, 300.0, 820.0, 700.0), row_h: 70.0, text_size: 30, top: Default::default() },
             state: State(String::new()),
         }
+    }
+    pub fn voice(entry: EntryId) -> Self {
+        SearchScreen { voice: true, ..Self::new(entry) }
     }
     /// The keyboard typing a name, the field starting with the current name (when renaming).
     pub fn name(entry: EntryId, purpose: NamePurpose) -> Self {
@@ -612,7 +619,9 @@ impl Screen<YtHost> for SearchScreen {
         // The query as typed (its end, with the cursor, when it is longer than the field).
         let room = field.w - 72.0;
         if self.query.is_empty() {
-            let hint = crate::i18n::tr(if crate::textin::exclusive() {
+            let hint = crate::i18n::tr(if self.voice && crate::textin::exclusive() {
+                "Press the microphone and speak"
+            } else if crate::textin::exclusive() {
                 "Press OK to type"
             } else if self.address() {
                 "For example socks5h://192.168.0.10:1080"
@@ -621,7 +630,12 @@ impl Screen<YtHost> for SearchScreen {
             } else {
                 "Type with the keyboard below\u{2026}"
             });
-            ui::text_cut(p, f.measure, hint, field.x + 36.0, field.y + 26.0, room, 40, ui::FAINT, ui::ALIGN_LEFT, false);
+            let voice = self.voice && crate::textin::exclusive();
+            let (at, ink) = if voice { (76.0, ui::WHITE) } else { (0.0, ui::FAINT) };
+            if voice {
+                ui::icon::draw(p, ui::icon::Kind::Mic, Rect::new(field.x + 36.0, field.y + 26.0, 52.0, 52.0), ui::WHITE, false);
+            }
+            ui::text_cut(p, f.measure, hint, field.x + 36.0 + at, field.y + 26.0, room - at, 40, ink, ui::ALIGN_LEFT, false);
         } else {
             // Longer than the field: its start fades out at the left edge.
             let shown = match self.cursor {

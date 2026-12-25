@@ -45,6 +45,8 @@ pub enum YtArg {
     /// leftmost card goes back to the sidebar, as it does from a section.
     SidebarFeed(FeedKey),
     Search,
+    /// Search opened to be spoken to: it says to press the microphone.
+    SearchVoice,
     Player { video_id: String, playlist: Option<String> },
     Settings(SettingsPage),
     SignIn,
@@ -121,6 +123,7 @@ impl ScreenArg for YtArg {
             YtArg::Feed(_) => 2,
             YtArg::SidebarFeed(_) => 35,
             YtArg::Search => 3,
+            YtArg::SearchVoice => 49,
             YtArg::Player { .. } => 4,
             YtArg::Settings(_) => 5,
             YtArg::SignIn => 6,
@@ -433,6 +436,7 @@ impl Mounter<YtHost> for Mount {
             YtArg::Feed(k) => Box::new(screens::feed::FeedScreen::new(entry, k.clone())),
             YtArg::SidebarFeed(k) => Box::new(screens::feed::FeedScreen::new(entry, k.clone()).from_sidebar()),
             YtArg::Search => Box::new(screens::search::SearchScreen::new(entry)),
+            YtArg::SearchVoice => Box::new(screens::search::SearchScreen::voice(entry)),
             YtArg::Player { video_id, playlist } => {
                 Box::new(screens::player::PlayerScreen::new(entry, video_id.clone(), playlist.clone()))
             }

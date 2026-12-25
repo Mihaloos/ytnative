@@ -229,8 +229,12 @@ pub struct Panel {
     opened: u32,
     seen: bool,
     gone: Option<u32>,
+    /// When it came back after being away.
+    back: Option<u32>,
 }
 
+/// How soon after the keyboard is back its text is what was said.
+const SPOKEN_MS: u32 = 2000;
 /// How long an asked-for keyboard may take to come up.
 const COMES_UP_MS: u32 = 1500;
 /// Longer than LG's voice panel waits for an answer (30 s, and listening before it).
@@ -248,12 +252,15 @@ pub enum PanelIs {
 
 impl Panel {
     pub fn opened(now: u32) -> Panel {
-        Panel { opened: now, seen: false, gone: None }
+        Panel { opened: now, ..Panel::default() }
     }
     pub fn frame(&mut self, shown: bool, now: u32) -> PanelIs {
         if shown {
             if !self.seen || self.gone.is_some() {
                 crate::log("textin: the TV keyboard is up");
+            }
+            if self.gone.is_some() {
+                self.back = Some(now);
             }
             (self.seen, self.gone) = (true, None);
             return PanelIs::Up;
@@ -268,9 +275,14 @@ impl Panel {
         if now.wrapping_sub(since) > VOICE_MS { PanelIs::Closed } else { PanelIs::Waiting }
     }
     /// The keyboard was up and is off screen: a key or a click that reaches the app then (no voice
-    /// panel took it) means the viewer closed it, and text that comes was spoken.
+    /// panel took it) means the viewer closed it.
     pub fn away(&self) -> bool {
         self.gone.is_some()
+    }
+    /// Text of `chars` characters that comes now was spoken: from the voice panel itself, or as
+    /// the keyboard returns from it (as webOS 4.10 does), sooner than anybody types a word.
+    pub fn spoken(&self, chars: usize, now: u32) -> bool {
+        self.away() || (chars > 1 && self.back.is_some_and(|b| now.wrapping_sub(b) < SPOKEN_MS))
     }
 }
 
@@ -322,9 +334,13 @@ mod tests {
         // The microphone: the keyboard goes, the viewer speaks, the keyboard comes back.
         assert_eq!(p.frame(false, 9000), PanelIs::Waiting);
         assert_eq!(p.frame(false, 30_000), PanelIs::Waiting);
-        assert!(p.away(), "text that comes now was spoken");
+        assert!(p.spoken(9, 30_100), "from the panel itself");
         assert_eq!(p.frame(true, 31_000), PanelIs::Up);
         assert!(!p.away());
+        assert!(p.spoken(9, 31_050), "as the keyboard returns");
+        assert!(!p.spoken(1, 31_050), "a letter typed");
+        assert!(!p.spoken(9, 34_000), "a word picked on the keyboard");
+        assert!(!Panel::opened(0).spoken(9, 10));
         // Closed: the next key is the app's, and so is a keyboard long gone.
         assert_eq!(p.frame(false, 40_000), PanelIs::Waiting);
         assert!(p.away());
