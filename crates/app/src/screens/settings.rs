@@ -157,7 +157,7 @@ fn label_of(it: &Item, s: &Settings) -> Option<&'static str> {
 /// The next action for a colour button. "mini player" is offered only where there is one (`mini`:
 /// the setting is on and the TV can place the picture).
 fn cycle_key(k: &mut String, d: i32, mini: bool) {
-    const A: &[&str] = &["none", "search", "settings", "accounts", "subtitles", "speed", "comments", "video info", "chapters", "screen off", "switch child", "mini player"];
+    const A: &[&str] = &["none", "search", "settings", "accounts", "subtitles", "speed", "comments", "video info", "chapters", "switch child", "screen off", "mini player"];
     let n = (A.len() - usize::from(!mini)) as i32;
     let i = A[..n as usize].iter().position(|x| *x == k).unwrap_or(0) as i32;
     *k = A[((i + d).rem_euclid(n)) as usize].into();
