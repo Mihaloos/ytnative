@@ -116,7 +116,8 @@ pub fn note_unavailable() {
 // The mark goes in the data folder, or in /tmp where that folder takes no new files (webOS 26,
 // #13): /tmp keeps it until the TV restarts.
 
-const MARK: &str = "tv-keyboard";
+// (The number: marks made before the race in LG's SDL was closed on webOS 4 say nothing now.)
+const MARK: &str = "tv-keyboard-2";
 
 fn marks() -> [std::path::PathBuf; 2] {
     [yt_core::paths::data_file(MARK), std::env::temp_dir().join(format!("ytnative-{MARK}"))]

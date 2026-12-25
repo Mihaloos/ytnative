@@ -897,19 +897,24 @@ pub fn pin_is_per_account(browse_id: &str) -> bool {
 
 /// Pinned pages per account (#71).
 /// Raised when [`Settings::apply_own_defaults`] gets a new choice to make.
-const OWN_DEFAULTS: u32 = 3;
+const OWN_DEFAULTS: u32 = 4;
 
 impl Settings {
     /// The starting choices of this build, made once, over settings saved by the original app
     /// too: Czech, videos that are not cut off partway, "Continue watching" on Home, and nothing
     /// to click away at the start; since the second round, 1080p (quicker to start than 4K),
     /// restricted mode and the red button between the children's Homes; since the third, twelve
-    /// videos on the screen at once. A later change in Settings stays. True: something to save.
+    /// videos on the screen at once; since the fourth, the TV's keyboard again (its microphone),
+    /// which a crash since repaired had turned off. A later change in Settings stays. True: something to save.
     pub fn apply_own_defaults(&mut self) -> bool {
         if self.own_defaults >= OWN_DEFAULTS {
             return false;
         }
         let made = std::mem::replace(&mut self.own_defaults, OWN_DEFAULTS);
+        self.tv_keyboard = true;
+        if made >= 3 {
+            return true;
+        }
         self.card_columns = 6;
         if made >= 2 {
             return true;
@@ -1178,6 +1183,10 @@ mod tests {
         (s.own_defaults, s.card_columns, s.restricted) = (2, 3, false);
         assert!(s.apply_own_defaults());
         assert_eq!((s.card_columns, s.max_height, s.restricted), (6, 2160, false));
+        // The fourth's alone: the TV's keyboard.
+        (s.own_defaults, s.card_columns, s.tv_keyboard) = (3, 4, false);
+        assert!(s.apply_own_defaults());
+        assert!(s.tv_keyboard && s.card_columns == 4);
     }
 
     #[test]
