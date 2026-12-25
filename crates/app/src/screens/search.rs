@@ -190,8 +190,8 @@ pub struct SearchScreen {
     entry: EntryId,
     /// Set when the keyboard types a name instead of a search.
     naming: Option<NamePurpose>,
-    /// Opened to be spoken to. (The TV starts listening only from its keyboard's or the remote's
-    /// microphone: an app may not ask it to.)
+    /// Opened to be spoken to. (webOS 4.10 listens for an app only from its keyboard's microphone
+    /// key: an app may not ask it to, and the remote's opens the TV's own search instead.)
     voice: bool,
     /// The letters are typed as capitals.
     upper: bool,
@@ -620,7 +620,7 @@ impl Screen<YtHost> for SearchScreen {
         let room = field.w - 72.0;
         if self.query.is_empty() {
             let hint = crate::i18n::tr(if self.voice && crate::textin::exclusive() {
-                "Press the microphone and speak"
+                "Press the microphone on the right of the keyboard and speak"
             } else if crate::textin::exclusive() {
                 "Press OK to type"
             } else if self.address() {
