@@ -36,6 +36,14 @@ pub fn start() {
             },
         );
         crate::log(&format!("voice: interactor/register -> {ok}"));
+        // What the TV's own voice window does (its events' names; never what was said).
+        wide.subscribe(&format!("{VC}/getVoiceUiEvents"), r#"{"subscribe":true}"#, |m| {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(m) else { return };
+            let name = v["event"].as_str().unwrap_or("(none)");
+            if !name.ends_with("VoiceLevel") {
+                crate::log(&format!("voice: the TV's event {name} {}", v["errorCode"]));
+            }
+        });
     });
 }
 

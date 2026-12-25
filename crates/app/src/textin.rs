@@ -218,6 +218,68 @@ pub fn take_request() -> Option<bool> {
     }
 }
 
+/// The keyboard of the text input that is on, as the main loop sees it each frame.
+///
+/// Off screen is not closed: its microphone puts LG's voice panel in the keyboard's place, and what
+/// was said is typed into this same text input (webOS 4.10: ending the input there closed the
+/// panel before a word was said). So once the keyboard has been up, only the viewer being back in
+/// the app ([`Panel::away`]) ends it, or a long silence.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Panel {
+    opened: u32,
+    seen: bool,
+    gone: Option<u32>,
+}
+
+/// How long an asked-for keyboard may take to come up.
+const COMES_UP_MS: u32 = 1500;
+/// Longer than LG's voice panel waits for an answer (30 s, and listening before it).
+const VOICE_MS: u32 = 60_000;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PanelIs {
+    Up,
+    Waiting,
+    /// It never came up: this TV has none.
+    Missing,
+    /// It has been away too long.
+    Closed,
+}
+
+impl Panel {
+    pub fn opened(now: u32) -> Panel {
+        Panel { opened: now, seen: false, gone: None }
+    }
+    pub fn frame(&mut self, shown: bool, now: u32) -> PanelIs {
+        if shown {
+            if !self.seen || self.gone.is_some() {
+                crate::log("textin: the TV keyboard is up");
+            }
+            (self.seen, self.gone) = (true, None);
+            return PanelIs::Up;
+        }
+        if !self.seen {
+            return if now.wrapping_sub(self.opened) > COMES_UP_MS { PanelIs::Missing } else { PanelIs::Waiting };
+        }
+        let since = *self.gone.get_or_insert_with(|| {
+            crate::log("textin: the TV keyboard is off screen (closed, or its voice panel)");
+            now
+        });
+        if now.wrapping_sub(since) > VOICE_MS { PanelIs::Closed } else { PanelIs::Waiting }
+    }
+    /// The keyboard was up and is off screen: a key or a click that reaches the app then (no voice
+    /// panel took it) means the viewer closed it, and text that comes was spoken.
+    pub fn away(&self) -> bool {
+        self.gone.is_some()
+    }
+}
+
+/// Keys that say nothing about the viewer being back in the app: the pointer timing out (484) and
+/// the microphone that opens the voice panel (436).
+pub fn no_return(wcode: u32) -> bool {
+    matches!(wcode, 436 | 484)
+}
+
 /// Main loop: text input started or stopped.
 pub fn set_active(on: bool) {
     ACTIVE.store(on, Ordering::SeqCst);
@@ -249,6 +311,31 @@ mod tests {
         assert!(!opens(true, false, true, true), "over a video, where it crashed");
         assert!(opens(true, false, true, false));
         assert!(!opens(false, false, false, false), "the setting");
+    }
+
+    #[test]
+    fn the_voice_panel_in_the_keyboards_place_keeps_the_text_input() {
+        let mut p = Panel::opened(1000);
+        assert_eq!(p.frame(false, 1100), PanelIs::Waiting);
+        assert!(!p.away(), "not up yet: a key says nothing");
+        assert_eq!(p.frame(true, 1400), PanelIs::Up);
+        // The microphone: the keyboard goes, the viewer speaks, the keyboard comes back.
+        assert_eq!(p.frame(false, 9000), PanelIs::Waiting);
+        assert_eq!(p.frame(false, 30_000), PanelIs::Waiting);
+        assert!(p.away(), "text that comes now was spoken");
+        assert_eq!(p.frame(true, 31_000), PanelIs::Up);
+        assert!(!p.away());
+        // Closed: the next key is the app's, and so is a keyboard long gone.
+        assert_eq!(p.frame(false, 40_000), PanelIs::Waiting);
+        assert!(p.away());
+        assert_eq!(p.frame(false, 100_001), PanelIs::Closed);
+    }
+
+    #[test]
+    fn a_keyboard_that_never_comes_up_is_missing() {
+        let mut p = Panel::opened(1000);
+        assert_eq!(p.frame(false, 2500), PanelIs::Waiting);
+        assert_eq!(p.frame(false, 2501), PanelIs::Missing);
     }
 
     #[test]

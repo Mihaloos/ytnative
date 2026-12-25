@@ -397,7 +397,7 @@ fn main() {
         // Blanked by a colour button set to "screen off": stays black while a video plays (the
         // sound goes on) until the next key (#32).
         let mut screen_off = false;
-        let mut kb_since = 0u32;
+        let mut kb = textin::Panel::default();
         let mut foreground = true;
         // A key or a return to the foreground since the TV took the decoder back.
         let mut viewer_back = false;
@@ -439,7 +439,7 @@ fn main() {
                     wl::start_text_input();
                     textin::mark_opening(false);
                     textin::set_active(true);
-                    kb_since = now;
+                    kb = textin::Panel::opened(now);
                 }
                 Some(false) if textin::active() => {
                     sdl::SDL_StopTextInput();
@@ -447,22 +447,25 @@ fn main() {
                 }
                 _ => {}
             }
-            // Up: the TV has a keyboard. Not up 1.5 s after it was asked: closed by the viewer, or
-            // (never seen) this TV has none, and Search gets ytnative's own keys back.
+            // Up: the TV has a keyboard. Never up: this TV has none, and Search gets ytnative's
+            // own keys back. Off screen after it was up: closed, or its voice panel is there.
             #[cfg(not(windows))]
             if textin::active() {
-                if sdl::SDL_IsScreenKeyboardShown(win) != 0 {
+                let is = kb.frame(sdl::SDL_IsScreenKeyboardShown(win) != 0, now);
+                if is == textin::PanelIs::Up {
                     textin::note_shown();
                     // The pointer moves over the TV's keyboard, not this window, so no motion
                     // reaches the idle hide below: it would hide the pointer at each typed letter
                     // (#49). Counted as moving while the keyboard is up.
                     cursor_motion_at = now;
-                } else if now.wrapping_sub(kb_since) > 1500 {
+                } else if is != textin::PanelIs::Waiting {
                     sdl::SDL_StopTextInput();
                     textin::set_active(false);
                     textin::note_missing();
                 }
             }
+            // Said into the keyboard's voice panel: that is the whole search, no Enter needed.
+            let mut spoken = false;
             while sdl::SDL_PollEvent(ev.as_mut_ptr().cast()) != 0 {
                 match input::rd_u32(&ev, 0) {
                     sdl::SDL_QUIT => running = false,
@@ -470,7 +473,13 @@ fn main() {
                     // for every key).
                     sdl::SDL_TEXTINPUT if textin::active() => {
                         if let Some(t) = input::text_of(&ev) {
+                            let n = t.chars().count();
+                            if n > 1 {
+                                // Its length only: what is typed does not belong in the log.
+                                log(&format!("textin: {n} characters, keyboard {}", if kb.away() { "off screen" } else { "up" }));
+                            }
                             inputs.push(input::text(plx_machine::machine::TextEdit::Commit(t.into()), tick));
+                            spoken |= kb.away();
                         }
                     }
                     sdl::SDL_MOUSEMOTION => {
@@ -481,6 +490,10 @@ fn main() {
                         inputs.push(if mouse_down { input::drag(x, y, tick) } else { input::pointer(x, y, tick) });
                     }
                     sdl::SDL_MOUSEBUTTONDOWN if ev[16] == 1 => {
+                        if textin::active() && kb.away() {
+                            sdl::SDL_StopTextInput();
+                            textin::set_active(false);
+                        }
                         let (x, y) = input::pointer_xy(&ev);
                         mouse_down = true;
                         // A click is the viewer being back, as a key is (below).
@@ -509,6 +522,12 @@ fn main() {
                     }
                     sdl::SDL_KEYDOWN | sdl::SDL_KEYUP => {
                         let (state, wcode, sym) = input::decode_key(&ev);
+                        // The TV's keyboard was closed: this key is the page's again.
+                        if textin::active() && state & 0xff != 0 && kb.away() && !textin::no_return(wcode) {
+                            log(&format!("textin: key {wcode} with the TV keyboard off screen: it was closed"));
+                            sdl::SDL_StopTextInput();
+                            textin::set_active(false);
+                        }
                         // The TV's keyboard is up: its Backspace and Enter edit the search field.
                         if textin::active() && matches!(sym, 8 | 13 | 0x4000_0058) {
                             if state & 0xff != 0 {
@@ -626,6 +645,9 @@ fn main() {
                     }
                     _ => {}
                 }
+            }
+            if spoken {
+                inputs.push(input::text(plx_machine::machine::TextEdit::Commit("\n".into()), tick));
             }
 
             if let Some(r) = remote.as_mut() {
