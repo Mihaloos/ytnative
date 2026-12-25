@@ -34,13 +34,13 @@ pub fn accent() -> [f32; 4] {
 
 static CARD_COLS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(4);
 
-/// Cards per row (3..=5), from the "Card size" setting.
+/// Cards per row (3..=6), from the "Card size" setting.
 pub fn card_cols() -> usize {
-    CARD_COLS.load(std::sync::atomic::Ordering::Relaxed).clamp(3, 5) as usize
+    CARD_COLS.load(std::sync::atomic::Ordering::Relaxed).clamp(3, 6) as usize
 }
 
 pub fn set_card_cols(n: u8) {
-    CARD_COLS.store(n.clamp(3, 5), std::sync::atomic::Ordering::Relaxed);
+    CARD_COLS.store(n.clamp(3, 6), std::sync::atomic::Ordering::Relaxed);
 }
 
 // Off until the first frame applies the setting (which also sets the row room).
@@ -391,6 +391,11 @@ fn wrap2(m: &dyn plx_machine::machine::Measure, s: &str, w: f32, size: i32, bold
         return (s.to_string(), None);
     }
     (first.trim_end().to_string(), Some(rest.trim_start().to_string()))
+}
+
+/// The gap between cards, `wide` for the larger ones: six across keep the room for their pictures.
+pub fn card_gap(cols: usize, wide: f32) -> f32 {
+    if cols > 5 { 28.0 } else { wide }
 }
 
 /// A 16:9 card style that fits `cols` cards (with `gap`) into `width`.

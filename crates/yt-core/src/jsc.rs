@@ -6,13 +6,15 @@
 //! or the media server answers 403; some formats also carry a `signatureCipher` (the `s` value
 //! goes through another function). The solver parses the whole player script once and keeps a
 //! much smaller "preprocessed" copy with just those functions; that copy is cached on disk per
-//! player build, so the slow parse happens once per YouTube player release.
+//! player build, so the slow parse happens once per YouTube player release. Even that copy is
+//! some 4 MB, which a TV takes ten seconds to read: it is read once and stays loaded ([`Loaded`]),
+//! so each video only calls its functions.
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 
 const SOLVER_LIB: &str = include_str!("../../../vendor/ejs/yt.solver.lib.min.js");
 const SOLVER_CORE: &str = include_str!("../../../vendor/ejs/yt.solver.core.min.js");
@@ -40,47 +42,95 @@ const MEM_LIMIT: usize = 512 << 20;
 const JS_STACK: usize = 48 << 20;
 const THREAD_STACK: usize = 64 << 20;
 
+#[repr(C)]
+struct YtJs {
+    _opaque: [u8; 0],
+}
+
 extern "C" {
-    fn ytjs_eval(
-        code: *const u8,
-        len: usize,
-        timeout_secs: u32,
-        mem_limit: usize,
-        stack_limit: usize,
-        out: *mut *mut u8,
-        out_len: *mut usize,
-    ) -> i32;
+    fn ytjs_open(mem_limit: usize, stack_limit: usize) -> *mut YtJs;
+    fn ytjs_close(e: *mut YtJs);
+    fn ytjs_memory(e: *mut YtJs) -> usize;
+    fn ytjs_eval(e: *mut YtJs, code: *const u8, len: usize, timeout_secs: u32, out: *mut *mut u8, out_len: *mut usize) -> i32;
     fn ytjs_free(p: *mut u8);
 }
 
-/// Evaluates `code` as a global script on a fresh QuickJS runtime and returns the string value of
-/// its last expression. Runs on its own thread with a large stack.
-pub fn eval(code: &str, timeout_secs: u32) -> Result<String> {
-    let mut src = Vec::with_capacity(code.len() + 1);
-    src.extend_from_slice(code.as_bytes());
-    src.push(0);
-    let worker = std::thread::Builder::new()
-        .name("jsc".into())
-        .stack_size(THREAD_STACK)
-        .spawn(move || {
-            let (mut out, mut out_len) = (std::ptr::null_mut(), 0usize);
-            let rc = unsafe { ytjs_eval(src.as_ptr(), src.len() - 1, timeout_secs, MEM_LIMIT, JS_STACK, &mut out, &mut out_len) };
-            let text = if out.is_null() {
-                String::new()
-            } else {
-                let s = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(out, out_len) }).into_owned();
-                unsafe { ytjs_free(out) };
-                s
-            };
-            (rc, text)
-        })
-        .context("starting the JavaScript thread")?;
-    let (rc, text) = worker.join().map_err(|_| anyhow!("the JavaScript thread panicked"))?;
-    match rc {
-        0 => Ok(text),
-        1 => bail!("JavaScript error: {}", text.lines().take(6).collect::<Vec<_>>().join(" | ")),
-        _ => bail!("the JavaScript engine could not start"),
+/// A script for a [`Js`]: its text, its time limit, and where its answer goes (with the bytes the
+/// runtime holds after it).
+type Job = (String, u32, mpsc::Sender<(Result<String>, usize)>);
+
+/// A QuickJS runtime on a thread of its own with a large stack: what a script defines stays for
+/// the next one. Dropped, its memory is given back.
+struct Js {
+    jobs: Option<mpsc::Sender<Job>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Js {
+    fn start() -> Result<Js> {
+        let (jobs, todo) = mpsc::channel::<Job>();
+        let thread = std::thread::Builder::new()
+            .name("jsc".into())
+            .stack_size(THREAD_STACK)
+            .spawn(move || {
+                let e = unsafe { ytjs_open(MEM_LIMIT, JS_STACK) };
+                for (code, timeout_secs, answer) in todo {
+                    let r = if e.is_null() {
+                        (Err(anyhow!("the JavaScript engine could not start")), 0)
+                    } else {
+                        let r = Self::run_on(e, code, timeout_secs);
+                        (r, unsafe { ytjs_memory(e) })
+                    };
+                    let _ = answer.send(r);
+                }
+                unsafe { ytjs_close(e) };
+            })
+            .context("starting the JavaScript thread")?;
+        Ok(Js { jobs: Some(jobs), thread: Some(thread) })
     }
+
+    /// On the runtime's own thread.
+    fn run_on(e: *mut YtJs, code: String, timeout_secs: u32) -> Result<String> {
+        let mut src = code.into_bytes();
+        src.push(0);
+        let (mut out, mut out_len) = (std::ptr::null_mut(), 0usize);
+        let rc = unsafe { ytjs_eval(e, src.as_ptr(), src.len() - 1, timeout_secs, &mut out, &mut out_len) };
+        let text = if out.is_null() {
+            String::new()
+        } else {
+            let s = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(out, out_len) }).into_owned();
+            unsafe { ytjs_free(out) };
+            s
+        };
+        if rc != 0 {
+            bail!("JavaScript error: {}", text.lines().take(6).collect::<Vec<_>>().join(" | "));
+        }
+        Ok(text)
+    }
+
+    /// Evaluates `code` as a global script: the string value of its last expression, and the
+    /// bytes the runtime holds after it.
+    fn run(&self, code: String, timeout_secs: u32) -> Result<(String, usize)> {
+        let (tx, rx) = mpsc::channel();
+        self.jobs.as_ref().and_then(|j| j.send((code, timeout_secs, tx)).ok()).context("the JavaScript thread ended")?;
+        let (r, held) = rx.recv().map_err(|_| anyhow!("the JavaScript thread panicked"))?;
+        Ok((r?, held))
+    }
+}
+
+impl Drop for Js {
+    fn drop(&mut self) {
+        self.jobs = None; // the thread's loop ends
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Evaluates `code` as a global script on a fresh QuickJS runtime and returns the string value of
+/// its last expression.
+pub fn eval(code: &str, timeout_secs: u32) -> Result<String> {
+    Ok(Js::start()?.run(code.to_string(), timeout_secs)?.0)
 }
 
 /// Runs the solver on `input` (its JSON input, see vendor/ejs) and returns its output.
@@ -118,6 +168,38 @@ pub struct Player {
 
 /// Known answers of a sample challenge, to prove a freshly prepared player works before caching.
 const PROBE_N: &str = "5cNpZqIJ7ixNqU68Y7S";
+
+/// What answers a preprocessed player's challenges, as the solver's own `main` does after its
+/// parsing: the player sets `_result.n` and `_result.sig`, which take a challenge each.
+const PLAYER_HEAD: &str = r#"if (typeof structuredClone !== "function") {
+  globalThis.structuredClone = (x) => JSON.parse(JSON.stringify(x));
+}
+var ytnativeResult = { n: null, sig: null };
+(function (_result) {
+"#;
+const PLAYER_TAIL: &str = r#"
+})(ytnativeResult);
+function ytnativeSolve(requests) {
+  return requests.map(({ type, challenges }) => {
+    const f = ytnativeResult[type];
+    if (!f) return { type: "error", error: `Failed to extract ${type} function` };
+    try {
+      return { type: "result", data: Object.fromEntries(challenges.map((c) => [c, f(c)])) };
+    } catch (e) {
+      return { type: "error", error: e instanceof Error ? `${e.message}\n${e.stack}` : `${e}` };
+    }
+  });
+}
+"ready""#;
+
+/// The player whose functions are loaded in a runtime, kept from one video to the next.
+struct Loaded {
+    url: String,
+    js: Js,
+}
+
+/// Its lock is also what keeps two videos from solving at once (the memory twice).
+static RUNNING: Mutex<Option<Loaded>> = Mutex::new(None);
 
 static LOADED: Mutex<Option<Arc<Player>>> = Mutex::new(None);
 /// One player is prepared at a time: whoever needs the same one meanwhile waits for it instead of
@@ -247,6 +329,49 @@ impl Player {
         }
     }
 
+    /// Loads the player's functions, unless they are: (milliseconds taken, bytes held).
+    fn start(&self, running: &mut Option<Loaded>) -> Result<Option<(u128, usize)>> {
+        if running.as_ref().is_some_and(|l| l.url == self.url) {
+            return Ok(None);
+        }
+        *running = None; // another build's: its memory goes first
+        let t0 = std::time::Instant::now();
+        let js = Js::start()?;
+        let (_, held) = js.run([PLAYER_HEAD, self.preprocessed.as_str(), PLAYER_TAIL].concat(), SOLVE_TIMEOUT_SECS)?;
+        *running = Some(Loaded { url: self.url.clone(), js });
+        Ok(Some((t0.elapsed().as_millis(), held)))
+    }
+
+    /// Loads the player's functions before a video asks for them: (milliseconds taken, bytes
+    /// held), `None` when they were loaded already.
+    pub fn warm(&self) -> Result<Option<(u128, usize)>> {
+        self.start(&mut RUNNING.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// The solver's answers to `requests`, from the loaded player; should that fail, from a fresh
+    /// run of the whole solver.
+    fn answers(&self, requests: &[Value]) -> Result<Vec<Value>> {
+        let mut running = RUNNING.lock().unwrap_or_else(|p| p.into_inner());
+        let quick = self.start(&mut running).and_then(|_| {
+            let l = running.as_ref().context("the player is not loaded")?;
+            let (text, _) = l.js.run(format!("JSON.stringify(ytnativeSolve({}))", json!(requests)), SOLVE_TIMEOUT_SECS)?;
+            let r: Vec<Value> = serde_json::from_str(&text).context("the player's answer is not JSON")?;
+            if !r.iter().any(|r| r["type"] == "result") {
+                bail!("no challenge solved: {}", r.first().and_then(|r| r["error"].as_str()).unwrap_or("no answer"));
+            }
+            Ok(r)
+        });
+        let why = match quick {
+            Ok(r) => return Ok(r),
+            Err(e) => e,
+        };
+        eprintln!("[jsc] the loaded player failed, solving from scratch: {why:#}");
+        *running = None;
+        let input = json!({ "type": "preprocessed", "preprocessed_player": self.preprocessed, "requests": requests });
+        let mut out = run_solver(&input, SOLVE_TIMEOUT_SECS)?;
+        Ok(out["responses"].as_array_mut().map(std::mem::take).unwrap_or_default())
+    }
+
     /// Solves `n` and `sig` challenges: maps from each challenge to its answer.
     pub fn solve(&self, n: &[String], sig: &[String]) -> Result<(HashMap<String, String>, HashMap<String, String>)> {
         let mut requests = Vec::new();
@@ -259,16 +384,12 @@ impl Player {
         if requests.is_empty() {
             return Ok(Default::default());
         }
-        let input = json!({ "type": "preprocessed", "preprocessed_player": self.preprocessed, "requests": requests });
-        // One at a time: a video prepared ahead and one started meanwhile would need the memory twice.
-        static SOLVING: Mutex<()> = Mutex::new(());
-        let _one = SOLVING.lock().unwrap_or_else(|p| p.into_inner());
-        let out = run_solver(&input, SOLVE_TIMEOUT_SECS)?;
+        let responses = self.answers(&requests)?;
         let mut answers = [HashMap::new(), HashMap::new()];
         let kinds: Vec<usize> = [(!n.is_empty()).then_some(0), (!sig.is_empty()).then_some(1)].into_iter().flatten().collect();
         let mut failed = Vec::new();
         let asked = kinds.len();
-        for (r, kind) in out["responses"].as_array().into_iter().flatten().zip(kinds) {
+        for (r, kind) in responses.iter().zip(kinds) {
             // One kind without an answer: the formats that did not need it still play.
             if r["type"] != "result" {
                 failed.push(format!("{} challenge: {}", ["n", "sig"][kind], r["error"].as_str().unwrap_or("no answer")));
@@ -434,6 +555,27 @@ mod tests {
         let e = eval("throw new Error('boom')", 5).unwrap_err().to_string();
         assert!(e.contains("boom"), "{e}");
         assert!(eval("while (true) {}", 1).is_err(), "a runaway script is interrupted");
+    }
+
+    /// A made-up preprocessed player, shaped as the solver writes them.
+    fn player(url: &str, preprocessed: &str) -> Player {
+        Player { url: url.into(), signature_timestamp: None, solver: SOLVER_VERSION.into(), preprocessed: preprocessed.into() }
+    }
+
+    #[test]
+    fn a_player_is_loaded_once_and_answers_every_video() {
+        let one = |s: &str| vec![s.to_string()];
+        let p = player("/s/player/a/x.js", "(function (g) { var calls = 0; _result.n = (x) => `${x}-${++calls}`; _result.sig = (x) => x + 's'; }).call(this);");
+        let (n, sig) = p.solve(&one("a"), &one("b")).unwrap();
+        assert_eq!((n["a"].as_str(), sig["b"].as_str()), ("a-1", "bs"));
+        assert_eq!(p.solve(&one("a"), &[]).unwrap().0["a"], "a-2", "the same runtime, not a new one");
+        // One kind that fails leaves the other's answers.
+        let q = player("/s/player/b/x.js", "_result.n = (x) => x + '!'; _result.sig = () => { throw new Error('no'); };");
+        let (n, sig) = q.solve(&one("a"), &one("b")).unwrap();
+        assert!(n["a"] == "a!" && sig.is_empty(), "another build takes its place");
+        assert!(player("/s/player/c/x.js", "_result.n = () => { throw 'x'; };").solve(&one("a"), &[]).is_err());
+        assert!(player("/s/player/d/x.js", "this is no script").solve(&one("a"), &[]).is_err());
+        assert_eq!(q.solve(&one("a"), &[]).unwrap().0["a"], "a!", "works again after a failure");
     }
 
     #[test]

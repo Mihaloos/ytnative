@@ -1612,13 +1612,16 @@ impl AppRig {
     }
 
     /// Home has come: YouTube's player script is made ready now, before a video needs it (minutes
-    /// of work on a TV after each YouTube player release, nothing when it was done before).
+    /// of work on a TV after each YouTube player release), and its functions loaded (ten seconds,
+    /// once per run of the app).
     fn prepare_player(&mut self) {
         let session = self.session.clone();
         let _ = plx_base::task::spawn("player-script", move || {
             let Ok((http, Some(url))) = with_session(&session, |s| Ok((s.http.clone(), s.cfg.player_url.clone()))) else { return };
-            if let Err(e) = yt_core::jsc::Player::load(&http, &url) {
-                crate::log(&format!("player script: {e:#}"));
+            match yt_core::jsc::Player::load(&http, &url).and_then(|p| p.warm()) {
+                Ok(Some((ms, held))) => crate::log(&format!("player script: loaded in {ms} ms, holds {} MB", held >> 20)),
+                Ok(None) => {}
+                Err(e) => crate::log(&format!("player script: {e:#}")),
             }
         });
     }

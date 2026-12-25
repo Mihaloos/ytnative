@@ -29,7 +29,7 @@ const NAV_W: f32 = 390.0;
 /// down (Notifications, Channels...) must not send the list to its top and back again when it closes.
 fn spec(shorts: bool) -> GridSpec {
     let n = ui::card_cols();
-    let (cols, style) = if shorts { (ui::short_cols(n), ui::short_style(n, ROW_W, 40.0)) } else { (n, ui::card_style(n, ROW_W, 40.0)) };
+    let (cols, style) = if shorts { (ui::short_cols(n), ui::short_style(n, ROW_W, ui::card_gap(n, 40.0))) } else { (n, ui::card_style(n, ROW_W, ui::card_gap(n, 40.0))) };
     GridSpec { home_when_unfocused: false, ..GridSpec::new(150.0, 96.0).columns(cols, style, LEFT) }
 }
 const G_NAV: GroupId = GroupId(1);
@@ -50,14 +50,14 @@ const HELD_KEY_MS: u32 = 700;
 const BACK_TWICE_MS: u32 = 700;
 /// Shelf rows (Home, topics): 16:9 cards starting right of the sidebar.
 const SHELF_STYLE: RowStyle = RowStyle { w: 336.0, h: 189.0, gap: 40.0, margin_x: LEFT, ..RowStyle::HOME };
-/// Shelf styles for 3, 4 and 5 cards per row (sections hold a `&'static` style).
-static SHELF_STYLES: std::sync::LazyLock<[RowStyle; 3]> = std::sync::LazyLock::new(|| {
-    [3usize, 4, 5].map(|c| RowStyle { margin_x: LEFT, ..ui::card_style(c, ROW_W, 40.0) })
+/// Shelf styles for 3 to 6 cards per row (sections hold a `&'static` style).
+static SHELF_STYLES: std::sync::LazyLock<[RowStyle; 4]> = std::sync::LazyLock::new(|| {
+    [3usize, 4, 5, 6].map(|c| RowStyle { margin_x: LEFT, ..ui::card_style(c, ROW_W, ui::card_gap(c, 40.0)) })
 });
 
 /// The same for rows of Shorts: upright cards, as YouTube shows them.
-static SHORT_STYLES: std::sync::LazyLock<[RowStyle; 3]> = std::sync::LazyLock::new(|| {
-    [3usize, 4, 5].map(|c| RowStyle { margin_x: LEFT, ..ui::short_style(c, ROW_W, 40.0) })
+static SHORT_STYLES: std::sync::LazyLock<[RowStyle; 4]> = std::sync::LazyLock::new(|| {
+    [3usize, 4, 5, 6].map(|c| RowStyle { margin_x: LEFT, ..ui::short_style(c, ROW_W, ui::card_gap(c, 40.0)) })
 });
 
 fn shelf_style(shorts: bool) -> &'static RowStyle {

@@ -1,4 +1,4 @@
-/* One-shot JavaScript evaluation on QuickJS (vendor/quickjs) for yt-core's player challenge
+/* JavaScript evaluation on QuickJS (vendor/quickjs) for yt-core's player challenge
  * solver: plain C entry points, so Rust needs no bindings to QuickJS's inline JSValue helpers. */
 #include <stdlib.h>
 #include <string.h>
@@ -48,32 +48,63 @@ static char *value_string(JSContext *ctx, JSValueConst v, size_t *out_len) {
     return p;
 }
 
+struct ytjs {
+    JSRuntime *rt;
+    JSContext *ctx;
+    struct deadline d;
+};
+
+void ytjs_close(struct ytjs *e) {
+    if (!e)
+        return;
+    if (e->ctx)
+        JS_FreeContext(e->ctx);
+    if (e->rt)
+        JS_FreeRuntime(e->rt);
+    free(e);
+}
+
+/* A new runtime (NULL when it could not be set up), used and closed on the thread that opens it.
+ * `mem_limit` (bytes, 0 = none) and `stack_limit` (bytes) bound it. */
+struct ytjs *ytjs_open(size_t mem_limit, size_t stack_limit) {
+    struct ytjs *e = calloc(1, sizeof *e);
+    if (!e)
+        return NULL;
+    e->rt = JS_NewRuntime();
+    if (e->rt) {
+        if (mem_limit)
+            JS_SetMemoryLimit(e->rt, mem_limit);
+        JS_SetMaxStackSize(e->rt, stack_limit);
+        JS_SetInterruptHandler(e->rt, interrupt, &e->d);
+        e->ctx = JS_NewContext(e->rt);
+    }
+    if (!e->ctx) {
+        ytjs_close(e);
+        return NULL;
+    }
+    return e;
+}
+
+/* The bytes the runtime holds. */
+size_t ytjs_memory(struct ytjs *e) {
+    JSMemoryUsage u;
+    JS_ComputeMemoryUsage(e->rt, &u);
+    return (size_t)u.malloc_size;
+}
+
 /* Evaluates `code` (len bytes; code[len] must be 0) as a global script and returns the string
  * value of its last expression in *out (free with ytjs_free). Returns 0 on success; 1 on a JS
- * exception, *out then holding its message and stack; 2 when the engine could not be set up.
- * `timeout_secs` > 0 interrupts a script still running after that many seconds; `mem_limit`
- * (bytes, 0 = none) and `stack_limit` (bytes) bound the runtime. */
-int ytjs_eval(const char *code, size_t len, unsigned timeout_secs, size_t mem_limit, size_t stack_limit,
-              char **out, size_t *out_len) {
+ * exception, *out then holding its message and stack. What the script defines stays for the next
+ * one. `timeout_secs` > 0 interrupts a script still running after that many seconds. */
+int ytjs_eval(struct ytjs *js, const char *code, size_t len, unsigned timeout_secs, char **out, size_t *out_len) {
     *out = NULL;
     *out_len = 0;
-    JSRuntime *rt = JS_NewRuntime();
-    if (!rt)
-        return 2;
-    if (mem_limit)
-        JS_SetMemoryLimit(rt, mem_limit);
-    JS_SetMaxStackSize(rt, stack_limit);
-    struct deadline d = { timeout_secs ? now_secs() + (long long)timeout_secs : 0 };
-    JS_SetInterruptHandler(rt, interrupt, &d);
-    JSContext *ctx = JS_NewContext(rt);
-    if (!ctx) {
-        JS_FreeRuntime(rt);
-        return 2;
-    }
+    JSContext *ctx = js->ctx;
+    js->d.end = timeout_secs ? now_secs() + (long long)timeout_secs : 0;
     int rc;
     JSValue v = JS_Eval(ctx, code, len, "<solver>", JS_EVAL_TYPE_GLOBAL);
     /* Disarmed: once a timeout fired, it must not also break formatting the result or error. */
-    d.end = 0;
+    js->d.end = 0;
     if (JS_IsException(v)) {
         JSValue e = JS_GetException(ctx);
         size_t ml = 0, sl = 0;
@@ -108,8 +139,6 @@ int ytjs_eval(const char *code, size_t len, unsigned timeout_secs, size_t mem_li
         rc = *out ? 0 : 1;
     }
     JS_FreeValue(ctx, v);
-    JS_FreeContext(ctx);
-    JS_FreeRuntime(rt);
     return rc;
 }
 

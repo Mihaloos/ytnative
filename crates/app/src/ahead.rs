@@ -14,16 +14,25 @@ const DWELL_MS: u32 = 700;
 struct Gate {
     seen: Option<(String, u32)>,
     asked: bool,
+    /// The last one asked for: focused again after it played, it is not prepared once more (the
+    /// viewer moves on to another one, which would wait for it).
+    last: Option<String>,
 }
 
 impl Gate {
     /// The video to prepare now, on every frame until [`Gate::asked`] is set.
     fn step(&mut self, focused: Option<String>, now: u32) -> Option<String> {
         if self.seen.as_ref().map(|(v, _)| v) != focused.as_ref() {
+            self.asked = focused.is_some() && focused == self.last;
             self.seen = focused.map(|v| (v, now));
-            self.asked = false;
         }
         self.seen.as_ref().filter(|(_, since)| !self.asked && now.wrapping_sub(*since) >= DWELL_MS).map(|(v, _)| v.clone())
+    }
+
+    /// The preparation of `video_id` runs.
+    fn started(&mut self, video_id: String) {
+        self.asked = true;
+        self.last = Some(video_id);
     }
 }
 
@@ -48,7 +57,9 @@ pub fn frame(session: &Arc<Mutex<Option<Session>>>, allowed: bool, now: u32) {
         let mut g = g.borrow_mut();
         if let Some(v) = g.step(focused, now) {
             // Busy with the last card's: this one's turn comes when that is done.
-            g.asked = prepare(session, &v);
+            if prepare(session, &v) {
+                g.started(v);
+            }
         }
     });
 }
@@ -84,11 +95,13 @@ mod tests {
         assert_eq!(g.step(v("b"), 2100), None);
         assert_eq!(g.step(v("b"), 2200), v("b"));
         assert_eq!(g.step(v("b"), 2300), v("b"), "until it was taken on");
-        g.asked = true;
+        g.started("b".into());
         assert_eq!(g.step(v("b"), 9000), None);
-        // Back from the player: again.
+        // Back from the player: not the one that just played, but the next one.
         assert_eq!(g.step(None, 9100), None);
         assert_eq!(g.step(v("b"), 9200), None);
-        assert_eq!(g.step(v("b"), 9900), v("b"));
+        assert_eq!(g.step(v("b"), 9900), None);
+        assert_eq!(g.step(v("c"), 10_000), None);
+        assert_eq!(g.step(v("c"), 10_700), v("c"));
     }
 }

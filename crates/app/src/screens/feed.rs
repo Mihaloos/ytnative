@@ -35,7 +35,7 @@ fn is_channel(key: &FeedKey) -> bool {
 }
 
 fn spec(top: f32) -> GridSpec {
-    GridSpec::new(top, 96.0).columns(ui::card_cols(), ui::card_style(ui::card_cols(), 1652.0, 44.0), 112.0)
+    GridSpec::new(top, 96.0).columns(ui::card_cols(), ui::card_style(ui::card_cols(), 1652.0, ui::card_gap(ui::card_cols(), 44.0)), 112.0)
 }
 const G: GroupId = GroupId(1);
 const G_BTN: GroupId = GroupId(2);

@@ -519,8 +519,8 @@ fn all_items(page: SettingsPage, s: &Settings) -> Vec<Item> {
                 Opt("Screen size", |s| format!("{}%", s.ui_scale), |s, d| s.ui_scale = cycle(&[100u8, 97, 95, 92, 90], s.ui_scale, d)),
                 Opt("Titles under thumbnails", |s| on_off(s.titles_under), |s, _| s.titles_under = !s.titles_under),
                 Opt("Original video titles", |s| on_off(s.original_titles), |s, _| s.original_titles = !s.original_titles),
-                Opt("Card size", |s| match s.card_columns { 3 => "large".into(), 5 => "small".into(), _ => "medium".into() }, |s, d| {
-                    s.card_columns = cycle(&[3u8, 4, 5], s.card_columns, d)
+                Opt("Card size", |s| match s.card_columns { 3 => "large".into(), 5 => "small".into(), 6 => "smallest".into(), _ => "medium".into() }, |s, d| {
+                    s.card_columns = cycle(&[3u8, 4, 5, 6], s.card_columns, d)
                 }),
                 Opt("Interface language", |s| language_name(&s.ui_language), |s, d| {
                     let l = crate::i18n::picker_languages();
