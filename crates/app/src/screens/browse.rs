@@ -73,9 +73,30 @@ const SPACER: usize = usize::MAX;
 /// Room above the first row (the page title).
 const ROWS_TOP: f32 = 110.0;
 
+/// Home's quick search, beside the page title: the search button, then the last searches. It is
+/// above the first row, so it takes no room from the videos, and scrolls away with the page.
+const BAR_BASE: u32 = 0x3000_0000;
+const BAR_X: f32 = 560.0;
+const BAR_Y: f32 = 22.0;
+const BAR_H: f32 = 68.0;
+const BAR_GAP: f32 = 16.0;
+/// The widths of the search button and of a past search.
+const BAR_SEARCH_W: f32 = 300.0;
+const BAR_PAST_W: f32 = 270.0;
+const BAR_PAST_MAX: usize = 3;
+
+/// Element `n` of the quick search, the page's top edge being at `top`.
+fn bar_rect(n: usize, top: f32) -> Rect {
+    let past = n.saturating_sub(1) as f32;
+    let (x, w) = if n == 0 { (BAR_X, BAR_SEARCH_W) } else { (BAR_X + BAR_SEARCH_W + BAR_GAP + past * (BAR_PAST_W + BAR_GAP), BAR_PAST_W) };
+    Rect::new(x, top + BAR_Y, w, BAR_H)
+}
+
 /// The section's titled rows as a plx `Stack` page.
 struct Rows {
     key: FeedKey,
+    /// The quick search over them, with the last searches (Home only).
+    bar: Option<Vec<String>>,
 }
 
 impl StackPage<YtHost> for Rows {
@@ -85,7 +106,7 @@ impl StackPage<YtHost> for Rows {
         cx.views.store.feed(&self.key).map_or(0, |f| ((f.shelves.len() as u64) << 32) | f.gen as u64)
     }
     fn sections(&self, cx: &Cx<'_, YtHost>, out: &mut Vec<SectionSpec<usize>>) {
-        out.push(SectionSpec::new(SPACER, Kind::Custom { height: ROWS_TOP, focusable: false }, GroupId(90)));
+        out.push(SectionSpec::new(SPACER, Kind::Custom { height: ROWS_TOP, focusable: true }, GroupId(90)));
         if let Some(f) = cx.views.store.feed(&self.key) {
             for (i, row) in f.shelves.iter().enumerate() {
                 let style = shelf_style(all_shorts(&f.cards[row.range.clone()]));
@@ -101,6 +122,37 @@ impl StackPage<YtHost> for Rows {
         let r = f.shelves.get(k)?;
         // A row with a token asks for more as focus nears its end (plx's look-ahead).
         Some(CardsSrc { cards: &f.cards[r.range.clone()], more: r.continuation.is_some() })
+    }
+    // The quick search: the button and the past searches side by side.
+    fn plain_len(&self, k: usize) -> usize {
+        self.bar.as_ref().filter(|_| k == SPACER).map_or(0, |past| 1 + past.len())
+    }
+    fn plain_elem(&self, k: usize, n: usize) -> Option<u32> {
+        (n < self.plain_len(k)).then_some(BAR_BASE + n as u32)
+    }
+    fn plain_step(&self, k: usize, at: usize, dir: Dir) -> Option<usize> {
+        match dir {
+            Dir::Left => at.checked_sub(1),
+            // The end of the bar, not a card further down.
+            Dir::Right => Some((at + 1).min(self.plain_len(k) - 1)),
+            _ => None,
+        }
+    }
+    fn element_rect(&self, _cx: &Cx<'_, YtHost>, _k: usize, n: usize, section: Rect) -> Rect {
+        bar_rect(n, section.y)
+    }
+    fn plain_group(&self, _cx: &Cx<'_, YtHost>, k: usize, id: GroupId, extent: Rect) -> GroupSpec {
+        use plx_ui::screen::{AxisMask, EdgeRule, ElemKind, GroupKind, Seat};
+        GroupSpec {
+            id,
+            kind: GroupKind::Free,
+            seat: Seat::First,
+            reachable: AxisMask::BOTH,
+            edge: [EdgeRule::Stop, EdgeRule::Geometric, EdgeRule::Stop, EdgeRule::Stop],
+            extent,
+            len: self.plain_len(k),
+            elem: ElemKind::Bare,
+        }
     }
     /// The first row is revealed with the page at its top: its heading stays below the title
     /// band (plx's usual margin would let a scroll kept from before hide it there).
@@ -253,7 +305,7 @@ impl BrowseScreen {
             grid: Grid::new(entry, spec(section == Section::Shorts)),
             cols: ui::card_cols(),
             stack: Stack::new(entry).clipped(Rect::new(0.0, 0.0, 1920.0, 1080.0)),
-            rows: Rows { key: FeedKey::Section(section) },
+            rows: Rows { key: FeedKey::Section(section), bar: None },
             section,
             shown: None,
             nav_t: 0.0,
@@ -277,6 +329,34 @@ impl BrowseScreen {
         match &self.shown {
             Some((k, _)) => k.clone(),
             None => FeedKey::Section(self.section),
+        }
+    }
+
+    /// The quick search and the searches it offers, for what is on screen now.
+    fn refresh_bar(&mut self, cx: &Cx<'_, YtHost>) {
+        let s = &cx.views.store.settings;
+        let home = self.key() == FeedKey::Section(Section::Home) && !s.child_mode;
+        // The clock, where it is on, stands in the last one's place.
+        let max = if s.clock_on_pages { BAR_PAST_MAX - 1 } else { BAR_PAST_MAX };
+        self.rows.bar = home.then(|| yt_core::search_history::SearchHistory::load().list().iter().take(max).cloned().collect());
+    }
+
+    fn draw_bar(&self, f: &mut DrawFrame<'_, '_, YtHost>, past: &[String]) {
+        let top = -self.stack.scroll();
+        if top + BAR_Y + BAR_H <= 0.0 {
+            return;
+        }
+        let p = f.painter;
+        let at = f.cx.focus.current.filter(|k| k.entry == self.entry).map(|k| k.elem);
+        for n in 0..=past.len() {
+            let r = bar_rect(n, top);
+            let on = at == Some(BAR_BASE + n as u32);
+            let ink = if on { [0.09, 0.09, 0.11, 1.0] } else { ui::WHITE };
+            ui::fill(p, r, BAR_H / 2.0, if on { [0.94, 0.94, 0.96, 1.0] } else { [1.0, 1.0, 1.0, 0.12] });
+            let kind = if n == 0 { ui::icon::Kind::Search } else { ui::icon::Kind::History };
+            ui::icon::draw(p, kind, Rect::new(r.x + 22.0, r.y + 18.0, 32.0, 32.0), ink, false);
+            let label = if n == 0 { crate::i18n::tr("Search") } else { past[n - 1].as_str() };
+            ui::text_cut(p, f.measure, label, r.x + 68.0, r.y + 15.0, r.w - 92.0, 28, ink, ui::ALIGN_LEFT, true);
         }
     }
 
@@ -311,7 +391,7 @@ impl BrowseScreen {
         self.grid = Grid::new(self.entry, spec(self.shorts_page()));
         self.cols = ui::card_cols();
         self.stack = Stack::new(self.entry).clipped(Rect::new(0.0, 0.0, 1920.0, 1080.0));
-        self.rows = Rows { key: self.key() };
+        self.rows = Rows { key: self.key(), bar: None };
         // The card focus was on belongs to the page left behind.
         self.content_last.set(0);
     }
@@ -508,6 +588,10 @@ impl Machine<YtHost> for BrowseScreen {
             self.open_elem(e, cx, fx);
             return Handled::Yes;
         }
+        // What the quick search offers: another section, another child, or a search made meanwhile.
+        if self.rows.bar.is_none() || matches!(ev, ScreenEvent::Mount | ScreenEvent::Uncover | ScreenEvent::Async(..)) {
+            self.refresh_bar(cx);
+        }
         let items = nav_items(cx);
         self.apply_subs_seek(cx, fx);
         self.reload_group_channels(cx, fx);
@@ -703,6 +787,19 @@ impl Machine<YtHost> for BrowseScreen {
                         fx.push(Fx::Nav(NavOp::Push(arg)));
                     }
                     _ => return Handled::No,
+                }
+                return Handled::Yes;
+            }
+            ScreenEvent::Activate(e) if (BAR_BASE..NAV_BASE).contains(e) => {
+                let past = self.rows.bar.as_ref().and_then(|b| b.get((*e - BAR_BASE).checked_sub(1)? as usize)).cloned();
+                match past {
+                    Some(q) => {
+                        if cx.views.store.settings.search_history {
+                            let _ = yt_core::search_history::record(&q);
+                        }
+                        fx.push(Fx::Nav(NavOp::Push(YtArg::Feed(FeedKey::Search { query: q, params: None }))));
+                    }
+                    None => fx.push(Fx::Nav(NavOp::Push(YtArg::Search))),
                 }
                 return Handled::Yes;
             }
@@ -959,6 +1056,11 @@ impl Screen<YtHost> for BrowseScreen {
                 }
             }
         };
+        if self.rows_mode(cx) {
+            if let Some(past) = &self.rows.bar {
+                self.draw_bar(f, past);
+            }
+        }
         if cx.views.store.settings.clock_on_pages {
             common::clock_block(p, cx, 1824.0, 22.0);
         }
@@ -1033,6 +1135,27 @@ impl Screen<YtHost> for BrowseScreen {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// The quick search stands beside the title and above the first row, inside the screen.
+    #[test]
+    fn the_quick_search_fits_above_the_rows() {
+        let rows = Rows { key: FeedKey::Section(Section::Home), bar: Some(vec!["a".into(), "b".into(), "c".into()]) };
+        let n = StackPage::<YtHost>::plain_len(&rows, SPACER);
+        assert_eq!(n, 1 + BAR_PAST_MAX);
+        for i in 0..n {
+            let r = bar_rect(i, 0.0);
+            assert!(r.x >= BAR_X && r.x + r.w <= 1920.0 - LEFT && r.y + r.h <= ROWS_TOP, "{i}");
+            assert!(i == 0 || r.x >= bar_rect(i - 1, 0.0).x + bar_rect(i - 1, 0.0).w + BAR_GAP - 0.1, "{i}");
+        }
+        let step = |at, dir| StackPage::<YtHost>::plain_step(&rows, SPACER, at, dir);
+        assert_eq!((step(0, Dir::Right), step(3, Dir::Right), step(1, Dir::Left)), (Some(1), Some(3), Some(0)));
+        assert_eq!((step(0, Dir::Left), step(0, Dir::Down)), (None, None), "the sidebar, the first row");
+        // Not over the shelves, nor where there is no search.
+        assert_eq!(StackPage::<YtHost>::plain_len(&rows, 0), 0);
+        assert_eq!(StackPage::<YtHost>::plain_len(&Rows { key: FeedKey::Section(Section::Music), bar: None }, SPACER), 0);
+    }
+
     /// Opening the sidebar moves focus off the grid: the grid must keep its scroll then, so a list
     /// scrolled down (Notifications, Channels...) stays where it is under the sidebar.
     #[test]
