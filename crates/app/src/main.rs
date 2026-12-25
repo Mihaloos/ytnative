@@ -26,8 +26,6 @@ mod live_chat;
 mod relaunch;
 mod saver;
 #[cfg(not(windows))]
-mod mic;
-#[cfg(not(windows))]
 mod voice;
 mod lounge;
 mod net;

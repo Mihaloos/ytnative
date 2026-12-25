@@ -82,10 +82,6 @@ impl Remote {
                 self.next_ms = now.ms + 120;
                 continue;
             }
-            if tok == "mictest" {
-                crate::mic::trial();
-                continue;
-            }
             if tok == "release" {
                 out.push(crate::input::release(now));
                 self.next_ms = now.ms + 400;
