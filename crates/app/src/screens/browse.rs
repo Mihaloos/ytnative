@@ -73,9 +73,9 @@ const SPACER: usize = usize::MAX;
 /// Room above the first row (the page title).
 const ROWS_TOP: f32 = 110.0;
 
-/// Home's quick search, beside the page title: the search button, the microphone, then the last
-/// searches. It is
-/// above the first row, so it takes no room from the videos, and scrolls away with the page.
+/// The quick search of every section, beside the page title: the search button, the microphone,
+/// then the last searches. It is above the first row, so it takes no room from the videos, and
+/// scrolls away with the page.
 const BAR_BASE: u32 = 0x3000_0000;
 const BAR_X: f32 = 560.0;
 const BAR_Y: f32 = 22.0;
@@ -86,6 +86,7 @@ const BAR_SEARCH_W: f32 = 240.0;
 const BAR_MIC_W: f32 = 104.0;
 const BAR_PAST_W: f32 = 270.0;
 const BAR_PAST_MAX: usize = 3;
+const G_BAR: GroupId = GroupId(90);
 
 /// What element `n` of the quick search is.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -114,11 +115,49 @@ fn bar_rect(n: usize, top: f32) -> Rect {
     Rect::new(x, top + BAR_Y, w, BAR_H)
 }
 
+/// The quick search as a focus group of `len` elements, the page's top edge being at `top`.
+fn bar_group(len: usize, top: f32) -> GroupSpec {
+    use plx_ui::screen::{AxisMask, EdgeRule, ElemKind, GroupKind, Seat};
+    GroupSpec {
+        id: G_BAR,
+        kind: GroupKind::Free,
+        seat: Seat::First,
+        // Entered from below only: Right on a page's last card must not land up here.
+        reachable: AxisMask::VERTICAL,
+        edge: [EdgeRule::Stop, EdgeRule::Geometric, EdgeRule::Stop, EdgeRule::Stop],
+        extent: Rect::new(0.0, top, 1920.0, ROWS_TOP),
+        len,
+        elem: ElemKind::Bare,
+    }
+}
+
 /// The section's titled rows as a plx `Stack` page.
 struct Rows {
     key: FeedKey,
-    /// The quick search over them, with the last searches (Home only).
+    /// The quick search over them, or over the section's grid: its last searches. None in child mode.
     bar: Option<Vec<String>>,
+}
+
+impl Rows {
+    /// How many elements the quick search has.
+    fn bar_len(&self) -> usize {
+        self.bar.as_ref().map_or(0, |past| 2 + past.len())
+    }
+
+    /// Which element of the quick search `elem` is.
+    fn bar_index(&self, elem: u32) -> Option<usize> {
+        elem.checked_sub(BAR_BASE).map(|n| n as usize).filter(|n| *n < self.bar_len())
+    }
+
+    /// Where a move sideways from element `at` of the quick search ends inside it.
+    fn bar_step(&self, at: usize, dir: Dir) -> Option<usize> {
+        match dir {
+            Dir::Left => at.checked_sub(1),
+            // The end of the bar, not a card further down.
+            Dir::Right => Some((at + 1).min(self.bar_len() - 1)),
+            _ => None,
+        }
+    }
 }
 
 impl StackPage<YtHost> for Rows {
@@ -128,7 +167,7 @@ impl StackPage<YtHost> for Rows {
         cx.views.store.feed(&self.key).map_or(0, |f| ((f.shelves.len() as u64) << 32) | f.gen as u64)
     }
     fn sections(&self, cx: &Cx<'_, YtHost>, out: &mut Vec<SectionSpec<usize>>) {
-        out.push(SectionSpec::new(SPACER, Kind::Custom { height: ROWS_TOP, focusable: true }, GroupId(90)));
+        out.push(SectionSpec::new(SPACER, Kind::Custom { height: ROWS_TOP, focusable: true }, G_BAR));
         if let Some(f) = cx.views.store.feed(&self.key) {
             for (i, row) in f.shelves.iter().enumerate() {
                 let style = shelf_style(all_shorts(&f.cards[row.range.clone()]));
@@ -147,34 +186,19 @@ impl StackPage<YtHost> for Rows {
     }
     // The quick search: the button and the past searches side by side.
     fn plain_len(&self, k: usize) -> usize {
-        self.bar.as_ref().filter(|_| k == SPACER).map_or(0, |past| 2 + past.len())
+        if k == SPACER { self.bar_len() } else { 0 }
     }
     fn plain_elem(&self, k: usize, n: usize) -> Option<u32> {
         (n < self.plain_len(k)).then_some(BAR_BASE + n as u32)
     }
-    fn plain_step(&self, k: usize, at: usize, dir: Dir) -> Option<usize> {
-        match dir {
-            Dir::Left => at.checked_sub(1),
-            // The end of the bar, not a card further down.
-            Dir::Right => Some((at + 1).min(self.plain_len(k) - 1)),
-            _ => None,
-        }
+    fn plain_step(&self, _k: usize, at: usize, dir: Dir) -> Option<usize> {
+        self.bar_step(at, dir)
     }
     fn element_rect(&self, _cx: &Cx<'_, YtHost>, _k: usize, n: usize, section: Rect) -> Rect {
         bar_rect(n, section.y)
     }
-    fn plain_group(&self, _cx: &Cx<'_, YtHost>, k: usize, id: GroupId, extent: Rect) -> GroupSpec {
-        use plx_ui::screen::{AxisMask, EdgeRule, ElemKind, GroupKind, Seat};
-        GroupSpec {
-            id,
-            kind: GroupKind::Free,
-            seat: Seat::First,
-            reachable: AxisMask::BOTH,
-            edge: [EdgeRule::Stop, EdgeRule::Geometric, EdgeRule::Stop, EdgeRule::Stop],
-            extent,
-            len: self.plain_len(k),
-            elem: ElemKind::Bare,
-        }
+    fn plain_group(&self, _cx: &Cx<'_, YtHost>, k: usize, _id: GroupId, extent: Rect) -> GroupSpec {
+        bar_group(self.plain_len(k), extent.y)
     }
     /// The first row is revealed with the page at its top: its heading stays below the title
     /// band (plx's usual margin would let a scroll kept from before hide it there).
@@ -357,14 +381,18 @@ impl BrowseScreen {
     /// The quick search and the searches it offers, for what is on screen now.
     fn refresh_bar(&mut self, cx: &Cx<'_, YtHost>) {
         let s = &cx.views.store.settings;
-        let home = self.key() == FeedKey::Section(Section::Home) && !s.child_mode;
         // The clock, where it is on, stands in the last one's place.
         let max = if s.clock_on_pages { BAR_PAST_MAX - 1 } else { BAR_PAST_MAX };
-        self.rows.bar = home.then(|| yt_core::search_history::SearchHistory::load().list().iter().take(max).cloned().collect());
+        self.rows.bar = (!s.child_mode).then(|| yt_core::search_history::SearchHistory::load().list().iter().take(max).cloned().collect());
+    }
+
+    /// The page's top edge on screen: the quick search scrolls away with the page.
+    fn page_top(&self, cx: &Cx<'_, YtHost>) -> f32 {
+        if self.rows_mode(cx) { -self.stack.scroll() } else { -self.grid.scroll() }
     }
 
     fn draw_bar(&self, f: &mut DrawFrame<'_, '_, YtHost>, past: &[String]) {
-        let top = -self.stack.scroll();
+        let top = self.page_top(f.cx);
         if top + BAR_Y + BAR_H <= 0.0 {
             return;
         }
@@ -419,7 +447,7 @@ impl BrowseScreen {
         self.grid = Grid::new(self.entry, spec(self.shorts_page()));
         self.cols = ui::card_cols();
         self.stack = Stack::new(self.entry).clipped(Rect::new(0.0, 0.0, 1920.0, 1080.0));
-        self.rows = Rows { key: self.key(), bar: None };
+        self.rows = Rows { key: self.key(), bar: self.rows.bar.take() };
         // The card focus was on belongs to the page left behind.
         self.content_last.set(0);
     }
@@ -616,7 +644,7 @@ impl Machine<YtHost> for BrowseScreen {
             self.open_elem(e, cx, fx);
             return Handled::Yes;
         }
-        // What the quick search offers: another section, another child, or a search made meanwhile.
+        // What the quick search offers: another child, or a search made meanwhile.
         if self.rows.bar.is_none() || matches!(ev, ScreenEvent::Mount | ScreenEvent::Uncover | ScreenEvent::Async(..)) {
             self.refresh_bar(cx);
         }
@@ -920,6 +948,9 @@ impl Focusable<YtHost> for BrowseScreen {
             self.stack.view(&self.rows).groups(cx, out);
         } else {
             out.push(self.grid.group_spec(G_GRID, self.src(cx).cards.len()));
+            if self.rows.bar_len() > 0 {
+                out.push(bar_group(self.rows.bar_len(), self.page_top(cx)));
+            }
         }
     }
     fn group_of(&self, key: &u32, cx: &Cx<'_, YtHost>) -> Option<GroupId> {
@@ -929,7 +960,7 @@ impl Focusable<YtHost> for BrowseScreen {
         if self.rows_mode(cx) {
             return self.stack.view(&self.rows).group_of(key, cx);
         }
-        Some(G_GRID)
+        Some(if self.rows.bar_index(*key).is_some() { G_BAR } else { G_GRID })
     }
     fn neighbour(&self, key: FocusKey<u32>, dir: Dir, cx: &Cx<'_, YtHost>) -> Step<u32> {
         let items = nav_items(cx);
@@ -949,7 +980,19 @@ impl Focusable<YtHost> for BrowseScreen {
         if key.elem >= NAV_BASE && !self.nav_open.get() {
             // Focus parked on the hidden sidebar (start-up, before the section's cards are there):
             // Up/Down must not walk it, which switched sections unseen and started on another one.
-            return if dir == Dir::Left { self.left_edge(key, &items, cx) } else { Step::Edge };
+            return match dir {
+                Dir::Left => self.left_edge(key, &items, cx),
+                // An empty page still has the quick search.
+                Dir::Up if self.rows.bar_len() > 0 => Step::Move(FocusKey { entry: self.entry, elem: BAR_BASE }),
+                _ => Step::Edge,
+            };
+        }
+        if let Some(at) = self.rows.bar_index(key.elem) {
+            return match self.rows.bar_step(at, dir) {
+                Some(n) => Step::Move(FocusKey { entry: self.entry, elem: BAR_BASE + n as u32 }),
+                None if dir == Dir::Left => self.left_edge(key, &items, cx),
+                None => Step::Edge,
+            };
         }
         if key.elem >= NAV_BASE {
             // Right closes the sidebar, back to the card focus left (as BACK and a click beside it
@@ -978,6 +1021,10 @@ impl Focusable<YtHost> for BrowseScreen {
         if self.rows_mode(cx) {
             return self.stack.view(&self.rows).place(key, cx, at);
         }
+        if let Some(n) = self.rows.bar_index(*key) {
+            let rect = bar_rect(n, self.page_top(cx));
+            return Some(Placed { rect, rest_rect: rect, clip: Rect::FULL, index: Some(n as u32) });
+        }
         self.grid.place(cx, &self.src(cx), key, at)
     }
     fn reconcile(&self, want: FocusKey<u32>, cx: &Cx<'_, YtHost>) -> FocusKey<u32> {
@@ -999,7 +1046,7 @@ impl Focusable<YtHost> for BrowseScreen {
             return self.stack.view(&self.rows).reconcile(want, cx);
         }
         let src = self.src(cx);
-        let valid = if want.elem >= NAV_BASE { self.nav.index(want.elem, items.len()).is_some() } else { src.cards.iter().any(|c| c.elem == want.elem) };
+        let valid = if want.elem >= NAV_BASE { self.nav.index(want.elem, items.len()).is_some() } else { self.rows.bar_index(want.elem).is_some() || src.cards.iter().any(|c| c.elem == want.elem) };
         if valid {
             return want;
         }
@@ -1011,6 +1058,9 @@ impl Focusable<YtHost> for BrowseScreen {
     fn seat(&self, g: GroupId, from: Placed, cx: &Cx<'_, YtHost>) -> FocusKey<u32> {
         if self.rows_mode(cx) && g != G_NAV {
             return self.stack.view(&self.rows).seat(g, from, cx);
+        }
+        if g == G_BAR {
+            return FocusKey { entry: self.entry, elem: BAR_BASE };
         }
         let src = self.src(cx);
         if g == G_GRID {
@@ -1071,26 +1121,36 @@ impl Screen<YtHost> for BrowseScreen {
                 self.grid.record_stops(f, p, &src);
             }
         }
+        if !self.rows_mode(cx) {
+            for n in 0..self.rows.bar_len() {
+                ui::stop(f, FocusKey { entry: self.entry, elem: BAR_BASE + n as u32 }, bar_rect(n, self.page_top(cx)), Rect::FULL);
+            }
+        }
         if self.nav_open.get() {
             f.drop_stops_since(stops_before);
         }
         // Sidebar
         // Page title over a header band, after the content: scrolled rows go under it.
         ui::header_band(p, Rect::new(0.0, 0.0, 1920.0, 118.0));
-        match &self.shown {
+        let title = match &self.shown {
             // A channel's or playlist's own name, as on its page.
-            Some((_, title)) => ui::text_raw(p, title, LEFT, 30.0, 44, ui::WHITE, ui::ALIGN_LEFT, true),
+            Some((_, title)) => title.clone(),
             None => {
                 let name = self.section.name(&cx.views.store.settings);
                 match cx.views.store.child_name() {
-                    Some(c) => ui::text_raw(p, &format!("{} \u{2013} {}", crate::i18n::tr(&name), crate::i18n::tr(c)), LEFT, 30.0, 44, ui::WHITE, ui::ALIGN_LEFT, true),
-                    None => ui::text(p, &name, LEFT, 30.0, 44, ui::WHITE, ui::ALIGN_LEFT, true),
+                    Some(c) => format!("{} \u{2013} {}", crate::i18n::tr(&name), crate::i18n::tr(c)),
+                    None => crate::i18n::tr(&name).to_string(),
                 }
             }
         };
-        if self.rows_mode(cx) {
-            if let Some(past) = &self.rows.bar {
+        match &self.rows.bar {
+            Some(past) => {
+                // A long name (a pinned channel's) ends before the quick search.
+                ui::text_cut(p, f.measure, &title, LEFT, 30.0, BAR_X - LEFT - 24.0, 44, ui::WHITE, ui::ALIGN_LEFT, true);
                 self.draw_bar(f, past);
+            }
+            None => {
+                ui::text_raw(p, &title, LEFT, 30.0, 44, ui::WHITE, ui::ALIGN_LEFT, true);
             }
         }
         if cx.views.store.settings.clock_on_pages {
@@ -1184,6 +1244,9 @@ mod tests {
         let step = |at, dir| StackPage::<YtHost>::plain_step(&rows, SPACER, at, dir);
         assert_eq!((step(0, Dir::Right), step(4, Dir::Right), step(1, Dir::Left)), (Some(1), Some(4), Some(0)));
         assert_eq!((step(0, Dir::Left), step(0, Dir::Down)), (None, None), "the sidebar, the first row");
+        // The same elements over a grid, which has no spacer section of its own.
+        assert_eq!((rows.bar_index(BAR_BASE), rows.bar_index(BAR_BASE + 4)), (Some(0), Some(4)));
+        assert_eq!((rows.bar_index(BAR_BASE + 5), rows.bar_index(NAV_BASE), rows.bar_index(7)), (None, None, None));
         // Not over the shelves, nor where there is no search.
         assert_eq!(StackPage::<YtHost>::plain_len(&rows, 0), 0);
         assert_eq!(StackPage::<YtHost>::plain_len(&Rows { key: FeedKey::Section(Section::Music), bar: None }, SPACER), 0);
