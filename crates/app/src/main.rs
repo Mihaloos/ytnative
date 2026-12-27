@@ -92,7 +92,10 @@ fn data_dir() -> std::path::PathBuf {
     // while the files the app made there stay its own: a folder like that is still used, with
     // saves written over those files in place (yt_core::fsutil::write_atomic), rather than losing
     // the sign-in to a fresh folder.
+    // webOS 4.10 (B9) does the same at every restart. A folder the app itself made inside `data`
+    // while it still could stays its own, so that one is used, with the files moved over once.
     let own = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("data")));
+    let own = own.map(|d| own_folder(&d).unwrap_or(d));
     let candidates: Vec<std::path::PathBuf> =
         [Some(std::path::PathBuf::from(format!("/media/developer/{id}-data"))), own, Some(std::path::PathBuf::from(format!("/media/internal/.{id}")))]
             .into_iter()
@@ -123,7 +126,7 @@ fn data_dir() -> std::path::PathBuf {
 }
 
 /// A new file can be made in `dir` (and is removed again).
-#[cfg(not(windows))]
+#[cfg_attr(windows, allow(dead_code))]
 fn can_create_in(dir: &std::path::Path) -> bool {
     let probe = dir.join(format!(".probe.{}", std::process::id()));
     let ok = std::fs::OpenOptions::new().write(true).create_new(true).open(&probe).is_ok();
@@ -132,14 +135,32 @@ fn can_create_in(dir: &std::path::Path) -> bool {
     ok
 }
 
-/// `dir` holds the sign-in and the app may still write over it.
+/// The app's own folder inside the package's `data`: `data` belongs to root, and a restart leaves
+/// it writable for its owner only. The files `data` already holds come along when it is made (not
+/// later: a sign-in removed since must not come back). None: it cannot be made (any more).
+#[cfg_attr(windows, allow(dead_code))] // the TV's; built for the test
+fn own_folder(data: &std::path::Path) -> Option<std::path::PathBuf> {
+    let own = data.join("own");
+    if own.is_dir() {
+        return can_create_in(&own).then_some(own);
+    }
+    // Filled under another name first: a copy cut short (the TV switched off) starts over.
+    let half = data.join("own.new");
+    let _ = std::fs::remove_dir_all(&half);
+    std::fs::create_dir_all(&half).ok()?;
+    copy_missing(data, &half);
+    std::fs::rename(&half, &own).ok()?;
+    Some(own)
+}
+
+/// `dir` holds the app's files (settings without an account, too) and it may still write over them.
 #[cfg(not(windows))]
 fn owns_files_in(dir: &std::path::Path) -> bool {
-    ["accounts.json", "token.json"].iter().any(|f| std::fs::OpenOptions::new().append(true).open(dir.join(f)).is_ok())
+    ["accounts.json", "token.json", "settings.json"].iter().any(|f| std::fs::OpenOptions::new().append(true).open(dir.join(f)).is_ok())
 }
 
 /// Copies the files of `from` that `to` lacks, so moving to another folder keeps the sign-in.
-#[cfg(not(windows))]
+#[cfg_attr(windows, allow(dead_code))]
 fn copy_missing(from: &std::path::Path, to: &std::path::Path) {
     let Ok(entries) = std::fs::read_dir(from) else { return };
     for e in entries.flatten() {
@@ -1692,6 +1713,23 @@ fn deeplink(raw: &str) -> Option<Link> {
 #[cfg(test)]
 mod deeplink_tests {
     use super::*;
+
+    #[test]
+    fn the_own_folder_takes_the_files_over_once() {
+        let data = std::env::temp_dir().join(format!("ytnative-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("settings.json"), "old").unwrap();
+        std::fs::write(data.join("token.json"), "t").unwrap();
+        let own = super::own_folder(&data).unwrap();
+        assert_eq!(std::fs::read_to_string(own.join("settings.json")).unwrap(), "old");
+        std::fs::write(own.join("settings.json"), "new").unwrap();
+        std::fs::remove_file(own.join("token.json")).unwrap();
+        assert_eq!(super::own_folder(&data), Some(own.clone()));
+        assert_eq!(std::fs::read_to_string(own.join("settings.json")).unwrap(), "new", "not overwritten");
+        assert!(!own.join("token.json").exists(), "a sign-out stays");
+        let _ = std::fs::remove_dir_all(&data);
+    }
 
     #[test]
     fn links() {
