@@ -1,0 +1,13 @@
+{
+  "id": "cz.meteo.ythlas",
+  "version": "1.0.0",
+  "vendor": "doma",
+  "type": "web",
+  "main": "index.html",
+  "title": "YouTube hlas",
+  "icon": "icon.png",
+  "resolution": "1920x1080",
+  "disableBackHistoryAPI": true,
+  "handlesRelaunch": false,
+  "visible": false
+}

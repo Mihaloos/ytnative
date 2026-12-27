@@ -31,6 +31,7 @@ mod lounge;
 mod net;
 #[cfg_attr(windows, allow(dead_code))] // applied by the TV player only
 mod loudness;
+mod mic;
 mod mini;
 mod next_up;
 mod play_queue;
@@ -824,7 +825,7 @@ fn main() {
                         // as YouTube's own does (else it would play unseen, or be held paused).
                         if !foreground {
                             raising_until = now.wrapping_add(8000);
-                            bring_to_front();
+                            bring_to_front("the phone's video");
                         }
                         if in_player {
                             replace_player(&mut d, arg, &mut play_after_pop);
@@ -942,6 +943,12 @@ fn main() {
                 } else if screens::accounts::ask_who(&rig.store) {
                     d.request(MachineId::Nav, NavOp::Push(YtArg::WhoIsWatching));
                 }
+            }
+            // Home's microphone could not open the listening app: the search page, to be spoken to
+            // over the TV's keyboard.
+            #[cfg(not(windows))]
+            if mic::take_refused() {
+                d.request(MachineId::Nav, NavOp::Push(YtArg::SearchVoice));
             }
             // Deep links: a cold launch's or a relaunch's parameters (`v`, `contentTarget`, a search).
             // Held until the root (Browse) is mounted, so BACK from a linked video lands on Home.
@@ -1658,6 +1665,27 @@ enum Link {
     Search(String),
 }
 
+/// A URL query value: `+` and `%xx` undone.
+fn unescape(s: &str) -> String {
+    let s = s.replace('+', " ");
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hex = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok());
+            if let Some(x) = hex {
+                out.push(x);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// What a launch payload asks for: SAM's `{"parameters":{…}}`, or the parameters themselves, with
 /// `v` / `videoId`, `query`, or a `contentTarget` such as `https://www.youtube.com/tv?v=ID`,
 /// `youtu.be/ID`, `v=ID` or `search_query=…` (what LG's voice search and SmartTube links send).
@@ -1674,25 +1702,6 @@ fn deeplink(raw: &str) -> Option<Link> {
         return Some(Link::Search(q.trim().into()));
     }
     let target = p["contentTarget"].as_str()?;
-    let decode = |s: &str| {
-        let s = s.replace('+', " ");
-        let b = s.as_bytes();
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < b.len() {
-            if b[i] == b'%' && i + 2 < b.len() {
-                let hex = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok());
-                if let Some(x) = hex {
-                    out.push(x);
-                    i += 3;
-                    continue;
-                }
-            }
-            out.push(b[i]);
-            i += 1;
-        }
-        String::from_utf8_lossy(&out).into_owned()
-    };
     let query = target.split(['?', '#']).skip(1).flat_map(|q| q.split('&'));
     let mut pairs: Vec<(&str, &str)> = query.filter_map(|kv| kv.split_once('=')).collect();
     if !target.contains('?') {
@@ -1702,7 +1711,7 @@ fn deeplink(raw: &str) -> Option<Link> {
         return Some(Link::Video((*v).into()));
     }
     if let Some((_, q)) = pairs.iter().find(|(k, _)| *k == "search_query" || *k == "q") {
-        return Some(Link::Search(decode(q)));
+        return Some(Link::Search(unescape(q)));
     }
     if let Some(id) = target.split("youtu.be/").nth(1).map(|r| &r[..r.find(['?', '&', '/']).unwrap_or(r.len())]).filter(|v| valid(v)) {
         return Some(Link::Video(id.into()));
@@ -1749,17 +1758,17 @@ mod deeplink_tests {
 }
 
 /// Asks the TV to bring this app to the front (a phone cast to it while another app was there).
-fn bring_to_front() {
-    log("lounge: bringing the app to the front for the phone's video");
+pub fn bring_to_front(why: &str) {
+    log(&format!("front: bringing the app to the front for {why}"));
     #[cfg(not(windows))]
     std::thread::spawn(|| {
         let payload = format!(r#"{{"id":"{}"}}"#, plx_base::paths::app_id());
         match crate::ls2::Luna::sdl_app() {
             Ok(luna) => {
                 let r = luna.call("luna://com.webos.applicationManager/launch", &payload);
-                log(&format!("lounge: launch -> {r}"));
+                log(&format!("front: launch -> {r}"));
             }
-            Err(e) => log(&format!("lounge: no app connection to come to the front: {e}")),
+            Err(e) => log(&format!("front: no app connection to come to the front: {e}")),
         }
     });
 }

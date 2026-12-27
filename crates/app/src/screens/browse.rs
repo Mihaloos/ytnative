@@ -821,6 +821,8 @@ impl Machine<YtHost> for BrowseScreen {
             ScreenEvent::Activate(e) if (BAR_BASE..NAV_BASE).contains(e) => {
                 let to = match bar_item((*e - BAR_BASE) as usize) {
                     BarItem::Search => YtArg::Search,
+                    // (Opened over this page; what was said comes back as a search.)
+                    BarItem::Mic if crate::mic::ask() => return Handled::Yes,
                     BarItem::Mic => YtArg::SearchVoice,
                     BarItem::Past(i) => {
                         let Some(q) = self.rows.bar.as_ref().and_then(|b| b.get(i)).cloned() else { return Handled::Yes };
