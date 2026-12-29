@@ -484,7 +484,7 @@ impl BrowseScreen {
         self.grid = Grid::new(self.entry, spec(self.shorts_page()));
         self.cols = ui::card_cols();
         self.stack = Stack::new(self.entry).clipped(Rect::new(0.0, 0.0, 1920.0, 1080.0));
-        self.rows = Rows { key: self.key(), bar: self.rows.bar.take() };
+        self.rows = Rows { key: self.key(), bar: self.rows.bar.take(), kids: self.rows.kids };
         // The card focus was on belongs to the page left behind.
         self.content_last.set(0);
     }
