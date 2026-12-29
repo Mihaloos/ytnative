@@ -1248,6 +1248,12 @@ fn main() {
                     sdl::SDL_GL_GetDrawableSize(win, &mut dw, &mut dh);
                     r.take_shots(dw, dh);
                 }
+                #[cfg(not(windows))]
+                if let Some(r) = remote.as_mut() {
+                    let (mut dw, mut dh) = (0, 0);
+                    sdl::SDL_GL_GetDrawableSize(win, &mut dw, &mut dh);
+                    r.take_shot(dw, dh);
+                }
                 perf.draw(draw_t0.elapsed().as_micros() as u64);
                 if std::env::var_os("YTNATIVE_FRAME_DEBUG").is_some() {
                     log(&format!("framedbg draw {} us at {}", draw_t0.elapsed().as_micros(), now));

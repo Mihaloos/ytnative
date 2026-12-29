@@ -8,6 +8,7 @@ use std::ffi::CString;
 
 const DIR: &str = "/tmp/ytnative";
 const PATH: &str = "/tmp/ytnative/remote";
+const SHOT: &str = "/tmp/ytnative/shot.rgba";
 
 pub struct Remote {
     fd: i32,
@@ -16,6 +17,8 @@ pub struct Remote {
     /// Tokens not yet pressed: one per gap, like a person (an OK needs time to commit).
     queue: std::collections::VecDeque<String>,
     next_ms: u32,
+    /// "shot": the next frame drawn is saved ([`Remote::take_shot`]).
+    shot: bool,
 }
 
 impl Remote {
@@ -34,7 +37,7 @@ impl Remote {
             }
             // Hold a writer ourselves so the FIFO never reports EOF between external writes.
             let writer = libc::open(p.as_ptr(), libc::O_WRONLY | libc::O_NONBLOCK);
-            Some(Remote { fd, _writer: writer, buf: String::new(), queue: Default::default(), next_ms: 0 })
+            Some(Remote { fd, _writer: writer, buf: String::new(), queue: Default::default(), next_ms: 0, shot: false })
         }
     }
 
@@ -91,6 +94,12 @@ impl Remote {
                 self.next_ms = now.ms + ms;
                 continue;
             }
+            if tok == "shot" {
+                self.shot = true;
+                plx_machine::idle::invalidate();
+                self.next_ms = now.ms + 300;
+                continue;
+            }
             self.next_ms = now.ms + if tok == "ok" || tok == "enter" { 400 } else { 120 };
             let tok = tok.as_str();
             const ARROW: u32 = 1 << 30;
@@ -121,5 +130,25 @@ impl Remote {
             out.push(crate::input::key_input(sym, wcode, 0, now));
         }
         out
+    }
+
+    /// After a frame is drawn, before the swap: saves it when "shot" asked for one, as raw RGBA
+    /// rows from the bottom up (webOS gives a developer's app no screenshots). The video plane is
+    /// not in it.
+    pub fn take_shot(&mut self, w: i32, h: i32) {
+        extern "C" {
+            fn glBindFramebuffer(target: u32, fb: u32);
+            fn glReadPixels(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, data: *mut libc::c_void);
+        }
+        if !std::mem::take(&mut self.shot) || w <= 0 || h <= 0 {
+            return;
+        }
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        unsafe {
+            glBindFramebuffer(0x8D40, plx_base::surface::frame_fb());
+            glReadPixels(0, 0, w, h, 0x1908, 0x1401, px.as_mut_ptr().cast());
+        }
+        let saved = std::fs::write(SHOT, &px);
+        plx_base::eventlog::log(&format!("remote: shot {w}x{h} {saved:?}"));
     }
 }
