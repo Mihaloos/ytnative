@@ -93,9 +93,9 @@ impl Child {
     }
 }
 
-/// Part of the picture as texture coordinates.
+/// Part of the picture as a texture window: where it starts, and its size (as `Rect::cover_uv`).
 fn uv(x: f32, y: f32, d: f32) -> [f32; 4] {
-    [x / SIDE, y / SIDE, (x + d) / SIDE, (y + d) / SIDE]
+    [x / SIDE, y / SIDE, d / SIDE, d / SIDE]
 }
 
 fn draw(p: Painter, uv: [f32; 4], r: Rect, alpha: f32) {
@@ -203,6 +203,14 @@ mod tests {
         let last = Child::Little.at();
         assert!(500.0 * last + LARGE <= SIDE && 330.0 + SMALL <= SIDE);
         assert!(620.0 + (last + 1.0) * CELL <= SIDE && DRAWINGS as f32 * CELL <= SIDE);
+    }
+
+    /// A window is an offset and a size, not two corners: every part away from the picture's
+    /// corner was cut wrongly.
+    #[test]
+    fn a_part_keeps_its_own_size() {
+        assert_eq!(uv(0.0, 512.0, 256.0), [0.0, 0.5, 0.25, 0.25]);
+        assert_eq!(uv(512.0, 0.0, 512.0), [0.5, 0.0, 0.5, 0.5]);
     }
 
     #[test]

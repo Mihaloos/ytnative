@@ -145,14 +145,14 @@ struct Rows {
     key: FeedKey,
     /// The quick search over them, or over the section's grid: its last searches. None in child mode.
     bar: Option<Vec<String>>,
-    /// The children's switch is in it.
-    kids: bool,
+    /// Whose searches they are; with a child, the children's switch is first in it.
+    child: Option<crate::child::Child>,
 }
 
 impl Rows {
     /// The places the quick search has.
     fn bar_places(&self) -> std::ops::Range<usize> {
-        let first = usize::from(!self.kids);
+        let first = usize::from(self.child.is_none());
         first..self.bar.as_ref().map_or(first, |past| 3 + past.len())
     }
 
@@ -163,7 +163,7 @@ impl Rows {
     /// Where Up from the page lands: on the children's switch from the leftmost card, which is
     /// under it, else on Search.
     fn bar_seat(&self, from: Placed) -> u32 {
-        BAR_BASE + u32::from(!(self.kids && from.rest_rect.x < KIDS.x + KIDS.w / 2.0))
+        BAR_BASE + u32::from(!(self.child.is_some() && from.rest_rect.x < KIDS.x + KIDS.w / 2.0))
     }
 
     /// Which place of the quick search `elem` is.
@@ -382,7 +382,7 @@ impl BrowseScreen {
             grid: Grid::new(entry, spec(section == Section::Shorts)),
             cols: ui::card_cols(),
             stack: Stack::new(entry).clipped(Rect::new(0.0, 0.0, 1920.0, 1080.0)),
-            rows: Rows { key: FeedKey::Section(section), bar: None, kids: store.child().is_some() },
+            rows: Rows { key: FeedKey::Section(section), bar: None, child: store.child() },
             section,
             shown: None,
             nav_t: 0.0,
@@ -413,7 +413,7 @@ impl BrowseScreen {
     fn refresh_bar(&mut self, cx: &Cx<'_, YtHost>) {
         let s = &cx.views.store.settings;
         // The clock, where it is on, stands in the last one's place.
-        self.rows.kids = cx.views.store.child().is_some();
+        self.rows.child = cx.views.store.child();
         let max = if s.clock_on_pages { BAR_PAST_MAX - 1 } else { BAR_PAST_MAX };
         self.rows.bar = (!s.child_mode).then(|| yt_core::search_history::SearchHistory::load().list().iter().take(max).cloned().collect());
     }
@@ -484,7 +484,7 @@ impl BrowseScreen {
         self.grid = Grid::new(self.entry, spec(self.shorts_page()));
         self.cols = ui::card_cols();
         self.stack = Stack::new(self.entry).clipped(Rect::new(0.0, 0.0, 1920.0, 1080.0));
-        self.rows = Rows { key: self.key(), bar: self.rows.bar.take(), kids: self.rows.kids };
+        self.rows = Rows { key: self.key(), bar: self.rows.bar.take(), child: self.rows.child };
         // The card focus was on belongs to the page left behind.
         self.content_last.set(0);
     }
@@ -681,8 +681,14 @@ impl Machine<YtHost> for BrowseScreen {
             self.open_elem(e, cx, fx);
             return Handled::Yes;
         }
-        // What the quick search offers: another child, or a search made meanwhile.
-        if self.rows.bar.is_none() || matches!(ev, ScreenEvent::Mount | ScreenEvent::Uncover | ScreenEvent::Async(..)) {
+        // The other child's Home from now on: its searches, and its list of the section on screen
+        // (the first one's went; Home itself is loading by now).
+        let other_child = self.rows.child != cx.views.store.child();
+        if other_child && cx.views.store.feed(&self.key()).is_none() {
+            fx.push(Fx::App(YtFx::Load(self.key())));
+        }
+        // What the quick search offers may also be a search made meanwhile.
+        if other_child || self.rows.bar.is_none() || matches!(ev, ScreenEvent::Mount | ScreenEvent::Uncover | ScreenEvent::Async(..)) {
             self.refresh_bar(cx);
         }
         let items = nav_items(cx);
@@ -819,10 +825,6 @@ impl Machine<YtHost> for BrowseScreen {
             }
             ScreenEvent::Async(_, YtMsg::Loaded(_) | YtMsg::Failed(..) | YtMsg::SignIn) => {
                 self.leave_missing_section(cx, fx);
-                // The other child's lists: the one on screen went with the first one's.
-                if cx.views.store.feed(&self.key()).is_none() {
-                    fx.push(Fx::App(YtFx::Load(self.key())));
-                }
                 fx.invalidate(plx_machine::present::Provenance::Lifecycle);
             }
             // Moving through the sidebar with the keys switches to the section the focus rests on
@@ -1280,7 +1282,7 @@ mod tests {
     /// The quick search stands beside the title and above the first row, inside the screen.
     #[test]
     fn the_quick_search_fits_above_the_rows() {
-        let rows = Rows { key: FeedKey::Section(Section::Home), bar: Some(vec!["a".into(), "b".into(), "c".into()]), kids: false };
+        let rows = Rows { key: FeedKey::Section(Section::Home), bar: Some(vec!["a".into(), "b".into(), "c".into()]), child: None };
         let n = StackPage::<YtHost>::plain_len(&rows, SPACER);
         assert_eq!(n, 2 + BAR_PAST_MAX);
         assert_eq!((bar_item(1), bar_item(2), bar_item(3)), (BarItem::Search, BarItem::Mic, BarItem::Past(0)));
@@ -1298,14 +1300,14 @@ mod tests {
         assert_eq!((rows.bar_index(BAR_BASE + 6), rows.bar_index(NAV_BASE), rows.bar_index(7)), (None, None, None));
         // Not over the shelves, nor where there is no search.
         assert_eq!(StackPage::<YtHost>::plain_len(&rows, 0), 0);
-        assert_eq!(StackPage::<YtHost>::plain_len(&Rows { key: FeedKey::Section(Section::Music), bar: None, kids: true }, SPACER), 0);
+        assert_eq!(StackPage::<YtHost>::plain_len(&Rows { key: FeedKey::Section(Section::Music), bar: None, child: Some(crate::child::Child::Older) }, SPACER), 0);
     }
 
     /// The children's switch: left of the title, first in the quick search, and reached with Up
     /// only from the card under it.
     #[test]
     fn the_childrens_switch_is_first_in_the_quick_search() {
-        let rows = Rows { key: FeedKey::Section(Section::Home), bar: Some(vec!["a".into()]), kids: true };
+        let rows = Rows { key: FeedKey::Section(Section::Home), bar: Some(vec!["a".into()]), child: Some(crate::child::Child::Little) };
         assert_eq!(StackPage::<YtHost>::plain_len(&rows, SPACER), 4);
         assert_eq!(bar_item(0), BarItem::Children);
         let r = bar_rect(0, 0.0);
@@ -1319,7 +1321,7 @@ mod tests {
             Placed { rect: r, rest_rect: r, clip: Rect::FULL, index: None }
         };
         assert_eq!((rows.bar_seat(from(96.0)), rows.bar_seat(from(457.0))), (BAR_BASE, BAR_BASE + 1));
-        let alone = Rows { kids: false, ..rows };
+        let alone = Rows { child: None, ..rows };
         assert_eq!(alone.bar_seat(from(96.0)), BAR_BASE + 1);
     }
 
