@@ -53,7 +53,9 @@ const PANEL_H: f32 = 114.0;
 const PANEL_PAD: f32 = 16.0;
 const PANEL_RAD: f32 = 14.0;
 /// Panel colours: unfocused (a lifted dark) and focused (light, dark text: SmartTube's focus).
-const PANEL_IDLE: [f32; 4] = [1.0, 1.0, 1.0, 0.07];
+fn panel_idle() -> [f32; 4] {
+    crate::child::now().map_or([1.0, 1.0, 1.0, 0.07], |c| c.panel())
+}
 const PANEL_FOCUS: [f32; 4] = [0.94, 0.94, 0.96, 1.0];
 const PANEL_FOCUS_INK: [f32; 4] = [0.09, 0.09, 0.11, 1.0];
 const PANEL_FOCUS_DIM: [f32; 4] = [0.09, 0.09, 0.11, 0.66];
@@ -563,7 +565,7 @@ static BACKGROUND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::ne
 pub fn set_background(name: &str) {
     let i = BACKGROUNDS.iter().position(|b| b.0 == name).unwrap_or(0);
     BACKGROUND.store(i as u8, std::sync::atomic::Ordering::Relaxed);
-    let c = BACKGROUNDS[i].1;
+    let c = bg_rgb();
     plx_gfx::gfx::tokens::set_clear_black(c == (0.0, 0.0, 0.0));
     plx_gfx::gfx::tokens::set_clear_app(c);
 }
@@ -578,8 +580,11 @@ pub fn ground_black(dark: bool) {
     plx_gfx::gfx::tokens::set_clear_black(dark || bg_rgb() == (0.0, 0.0, 0.0));
 }
 
-/// The page background ("Background colour").
+/// The page background: the child's own colour, else the chosen one ("Background colour").
 pub fn bg_rgb() -> (f32, f32, f32) {
+    if let Some(c) = crate::child::now() {
+        return c.ground();
+    }
     BACKGROUNDS[BACKGROUND.load(std::sync::atomic::Ordering::Relaxed) as usize % BACKGROUNDS.len()].1
 }
 
@@ -981,7 +986,7 @@ impl CardSource<YtHost> for CardsSrc<'_> {
             }
             let s = whole(p, r);
             let panel = Rect::new(s.x, s.y + s.h + PANEL_GAP, s.w, PANEL_H);
-            fill(p, panel, PANEL_RAD, PANEL_IDLE);
+            fill(p, panel, PANEL_RAD, panel_idle());
             let (x, y) = (panel.x + PANEL_PAD, panel.y + 12.0);
             // Wrapping measures a title word by word; done once per (card, width), not per frame
             // (the page is drawn several times a frame, and a scroll draws every frame).
@@ -1096,6 +1101,8 @@ pub struct Row {
     pub icon: Option<icon::Kind>,
     /// A round picture in the icon's place (an account's), the icon until it has loaded.
     pub picture: Option<String>,
+    /// A child's picture in the icon's place (the switch to that child's Home).
+    pub child: Option<crate::child::Child>,
     /// A colour sample before the label (the accent colour's values).
     pub swatch: Option<[f32; 4]>,
     /// Label and value are drawn as given (server / user content, or already translated).
@@ -1120,6 +1127,10 @@ impl Row {
     }
     pub fn picture(mut self, url: Option<String>) -> Row {
         self.picture = url.filter(|u| !u.is_empty());
+        self
+    }
+    pub fn child(mut self, c: Option<crate::child::Child>) -> Row {
+        self.child = c;
         self
     }
     pub fn swatch(mut self, c: Option<[f32; 4]>) -> Row {
@@ -1243,7 +1254,9 @@ impl VList {
             if let Some(k) = row.icon {
                 let s = self.text_size as f32 * 1.15;
                 let tex = row.picture.as_deref().map_or(0, |url| plx_ui::tex::resolve_wh_on(0, url, 0, 0, false).0);
-                if tex != 0 {
+                if let Some(c) = row.child {
+                    crate::child::face(p, c, Rect::new(lx + (s - 54.0) / 2.0, r.y + (r.h - 54.0) / 2.0, 54.0, 54.0), true);
+                } else if tex != 0 {
                     // A little larger than the icon: a face needs the room.
                     let d = s * 1.3;
                     let pr = Rect::new(lx - (d - s) / 2.0, r.y + (r.h - d) / 2.0, d, d);

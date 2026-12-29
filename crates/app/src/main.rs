@@ -7,6 +7,7 @@ mod ahead;
 mod ai_channels;
 mod audio_only;
 mod ambient;
+mod child;
 mod christmas;
 mod crashtrace; // fatal-signal tracer -> /tmp/ytnative/crash.log (see `cargo xtask crash`)
 mod device;
@@ -382,6 +383,8 @@ fn main() {
         let mut christmas = christmas::Splash::default();
         // A key pressed over the hat is not released yet.
         let mut christmas_key = false;
+        // The page comes up with the picture of the child whose Home it is.
+        let mut child_due = true;
         let mut pointer_at: Option<(f32, f32)> = None;
         let (mut edge_v, mut edge_h) = (edge::Glide::default(), edge::Glide::default());
         let (mut cursor_motion_at, mut cursor_hidden) = (0u32, true);
@@ -648,7 +651,10 @@ fn main() {
                         rig.back_in_front(!foreground);
                         // An hour or more away: maybe someone else is watching now. Asked a moment
                         // later, so a phone's cast or a voice search coming with the return wins.
-                        if away_since.take().and_then(|t| t.elapsed().ok()).is_some_and(|d| d >= screens::accounts::WHO_AWAY) {
+                        let away = away_since.take().and_then(|t| t.elapsed().ok());
+                        // (Not back from a moment elsewhere, such as speaking a search.)
+                        child_due |= away.is_some_and(|d| d >= child::AWAY);
+                        if away.is_some_and(|d| d >= screens::accounts::WHO_AWAY) {
                             screens::accounts::ask_who_again();
                             who_due = Some(now.wrapping_add(1000));
                         }
@@ -1137,6 +1143,10 @@ fn main() {
             // edge scroll with arrows that carry no code).
             let remote_key = inputs.iter().any(|e| matches!(e.kind, plx_machine::machine::InputKind::Key { sym, wcode, .. } if sym != 0 || wcode != 0));
             let pressed = mouse_down || inputs.iter().any(|e| matches!(e.kind, plx_machine::machine::InputKind::Key { edge: plx_machine::machine::Edge::Down, sym, wcode, .. } if sym != 0 || wcode != 0));
+            if pressed {
+                child_due = false;
+                rig.child_shown.hide();
+            }
             // "What's new" is still under the hat: the key that ends the hat must not close it unseen.
             let news = |d: &Dispatcher<YtHost>| d.top_screen().map(|s| s.name()) == Some("whats_new") || d.surfaces_up().iter().any(|(_, n)| *n == "whats_new");
             // (Its release too: OK closes that page on the release.)
@@ -1223,6 +1233,12 @@ fn main() {
                 let (mut fw, mut fh) = (0, 0);
                 sdl::SDL_GL_GetDrawableSize(win, &mut fw, &mut fh);
                 sdl::glViewport(0, 0, fw, fh);
+                if top == Some("browse") && !christmas.covers() {
+                    if std::mem::take(&mut child_due) {
+                        rig.child_shown.show(now);
+                    }
+                    rig.child_shown.draw(now);
+                }
                 christmas.draw(&rig.store, pressed || !matches!(top, None | Some("browse" | "whats_new")) || d.surfaces_up().iter().any(|(_, n)| *n != "whats_new"), now);
                 sdl::glViewport(x, y, w, h);
                 tvhealth::draw();

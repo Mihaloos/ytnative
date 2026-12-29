@@ -605,6 +605,8 @@ pub struct AppRig {
     home_loaded: Option<(u32, MachineId)>,
     /// The screen that asked for Home last ([`AppRig::switch_child`] loads it again for it).
     home_asked: Option<MachineId>,
+    /// The large picture of the child whose Home came up.
+    pub child_shown: crate::child::Shown,
     /// Subscriptions loading on down to the remembered video: (its id, pages loaded for it).
     subs_restore: Option<(String, u32)>,
     next_req: u32,
@@ -827,6 +829,7 @@ impl AppRig {
             net_failed: Vec::new(),
             home_loaded: None,
             home_asked: None,
+            child_shown: Default::default(),
             subs_restore: None,
             next_req: 0,
             refused: Vec::new(),
@@ -1001,7 +1004,7 @@ impl AppRig {
     /// The other child's Home: its own videos to go on with, searches and suggestions. False: this
     /// TV has accounts, which keep these apart.
     pub fn switch_child(&mut self) -> bool {
-        if self.store.child_name().is_none() {
+        if self.store.child().is_none() {
             return false;
         }
         self.store.settings.little_home = !self.store.settings.little_home;
@@ -1011,7 +1014,7 @@ impl AppRig {
         if let Some(from) = self.home_asked {
             self.load_feed(from, FeedKey::Section(Section::Home));
         }
-        self.store.toast(crate::i18n::tr(self.store.child_name().unwrap_or_default()).to_string(), self.now_ms);
+        self.child_shown.show(self.now_ms);
         true
     }
 
@@ -1656,6 +1659,7 @@ impl AppRig {
         self.now_ms = now_ms;
         crate::ui::set_accent(&self.store.settings.accent);
         crate::ui::set_card_cols(self.store.settings.card_columns);
+        crate::child::set(self.store.child());
         crate::ui::set_background(self.store.settings.background_name());
         {
             let account = self.store.account_id();

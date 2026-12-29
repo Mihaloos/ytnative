@@ -498,8 +498,8 @@ impl Store {
     }
 
     /// Whose Home this is, on a TV without accounts: the two children's have one each.
-    pub fn child_name(&self) -> Option<&'static str> {
-        (!self.signed_in && self.accounts.is_empty()).then_some(if self.little { "Little one" } else { "Older one" })
+    pub fn child(&self) -> Option<crate::child::Child> {
+        (!self.signed_in && self.accounts.is_empty()).then_some(if self.little { crate::child::Child::Little } else { crate::child::Child::Older })
     }
 
     pub fn new(settings: Settings) -> Store {

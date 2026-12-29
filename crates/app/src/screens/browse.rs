@@ -74,7 +74,8 @@ const SPACER: usize = usize::MAX;
 const ROWS_TOP: f32 = 110.0;
 
 /// The quick search of every section, beside the page title: the search button, the microphone,
-/// then the last searches. It is above the first row, so it takes no room from the videos, and
+/// then the last searches. On a TV without accounts the children's switch comes first, left of the
+/// title. It is above the first row, so it takes no room from the videos, and
 /// scrolls away with the page.
 const BAR_BASE: u32 = 0x3000_0000;
 const BAR_X: f32 = 560.0;
@@ -87,10 +88,15 @@ const BAR_MIC_W: f32 = 104.0;
 const BAR_PAST_W: f32 = 270.0;
 const BAR_PAST_MAX: usize = 3;
 const G_BAR: GroupId = GroupId(90);
+/// The children's switch, and where the page title starts beside it.
+const KIDS: Rect = Rect::new(84.0, 8.0, 212.0, 100.0);
+const KIDS_TITLE_X: f32 = 320.0;
 
-/// What element `n` of the quick search is.
+/// What place `n` of the quick search is (its element is `BAR_BASE + n`; place 0 is there only
+/// with the children's switch).
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum BarItem {
+    Children,
     Search,
     Mic,
     Past(usize),
@@ -98,16 +104,18 @@ enum BarItem {
 
 fn bar_item(n: usize) -> BarItem {
     match n {
-        0 => BarItem::Search,
-        1 => BarItem::Mic,
-        _ => BarItem::Past(n - 2),
+        0 => BarItem::Children,
+        1 => BarItem::Search,
+        2 => BarItem::Mic,
+        _ => BarItem::Past(n - 3),
     }
 }
 
-/// Element `n` of the quick search, the page's top edge being at `top`.
+/// Place `n` of the quick search, the page's top edge being at `top`.
 fn bar_rect(n: usize, top: f32) -> Rect {
     let mic = BAR_X + BAR_SEARCH_W + BAR_GAP;
     let (x, w) = match bar_item(n) {
+        BarItem::Children => return Rect::new(KIDS.x, top + KIDS.y, KIDS.w, KIDS.h),
         BarItem::Search => (BAR_X, BAR_SEARCH_W),
         BarItem::Mic => (mic, BAR_MIC_W),
         BarItem::Past(i) => (mic + BAR_MIC_W + BAR_GAP + i as f32 * (BAR_PAST_W + BAR_GAP), BAR_PAST_W),
@@ -121,7 +129,8 @@ fn bar_group(len: usize, top: f32) -> GroupSpec {
     GroupSpec {
         id: G_BAR,
         kind: GroupKind::Free,
-        seat: Seat::First,
+        // (`Rows::bar_seat`)
+        seat: Seat::Projected,
         // Entered from below only: Right on a page's last card must not land up here.
         reachable: AxisMask::VERTICAL,
         edge: [EdgeRule::Stop, EdgeRule::Geometric, EdgeRule::Stop, EdgeRule::Stop],
@@ -136,25 +145,38 @@ struct Rows {
     key: FeedKey,
     /// The quick search over them, or over the section's grid: its last searches. None in child mode.
     bar: Option<Vec<String>>,
+    /// The children's switch is in it.
+    kids: bool,
 }
 
 impl Rows {
-    /// How many elements the quick search has.
+    /// The places the quick search has.
+    fn bar_places(&self) -> std::ops::Range<usize> {
+        let first = usize::from(!self.kids);
+        first..self.bar.as_ref().map_or(first, |past| 3 + past.len())
+    }
+
     fn bar_len(&self) -> usize {
-        self.bar.as_ref().map_or(0, |past| 2 + past.len())
+        self.bar_places().len()
     }
 
-    /// Which element of the quick search `elem` is.
+    /// Where Up from the page lands: on the children's switch from the leftmost card, which is
+    /// under it, else on Search.
+    fn bar_seat(&self, from: Placed) -> u32 {
+        BAR_BASE + u32::from(!(self.kids && from.rest_rect.x < KIDS.x + KIDS.w / 2.0))
+    }
+
+    /// Which place of the quick search `elem` is.
     fn bar_index(&self, elem: u32) -> Option<usize> {
-        elem.checked_sub(BAR_BASE).map(|n| n as usize).filter(|n| *n < self.bar_len())
+        elem.checked_sub(BAR_BASE).map(|n| n as usize).filter(|n| self.bar_places().contains(n))
     }
 
-    /// Where a move sideways from element `at` of the quick search ends inside it.
+    /// Where a move sideways from place `at` of the quick search ends inside it.
     fn bar_step(&self, at: usize, dir: Dir) -> Option<usize> {
         match dir {
-            Dir::Left => at.checked_sub(1),
+            Dir::Left => at.checked_sub(1).filter(|n| self.bar_places().contains(n)),
             // The end of the bar, not a card further down.
-            Dir::Right => Some((at + 1).min(self.bar_len() - 1)),
+            Dir::Right => Some((at + 1).min(self.bar_places().end - 1)),
             _ => None,
         }
     }
@@ -189,13 +211,17 @@ impl StackPage<YtHost> for Rows {
         if k == SPACER { self.bar_len() } else { 0 }
     }
     fn plain_elem(&self, k: usize, n: usize) -> Option<u32> {
-        (n < self.plain_len(k)).then_some(BAR_BASE + n as u32)
+        (n < self.plain_len(k)).then(|| BAR_BASE + (self.bar_places().start + n) as u32)
     }
     fn plain_step(&self, _k: usize, at: usize, dir: Dir) -> Option<usize> {
-        self.bar_step(at, dir)
+        let first = self.bar_places().start;
+        self.bar_step(first + at, dir).map(|n| n - first)
+    }
+    fn seat_override(&self, _cx: &Cx<'_, YtHost>, k: usize, from: Placed) -> Option<u32> {
+        (k == SPACER && self.bar_len() > 0).then(|| self.bar_seat(from))
     }
     fn element_rect(&self, _cx: &Cx<'_, YtHost>, _k: usize, n: usize, section: Rect) -> Rect {
-        bar_rect(n, section.y)
+        bar_rect(self.bar_places().start + n, section.y)
     }
     fn plain_group(&self, _cx: &Cx<'_, YtHost>, k: usize, _id: GroupId, extent: Rect) -> GroupSpec {
         bar_group(self.plain_len(k), extent.y)
@@ -214,6 +240,11 @@ impl StackPage<YtHost> for Rows {
             // An untitled row in a titled page reads as YouTube's own suggestions (as SmartTube).
             let title = if row.title.is_empty() { crate::i18n::tr("Suggestions") } else { row.title.as_str() };
             ui::text(f.painter, title, SHELF_STYLE.margin_x, r.y + 8.0, 32, ui::WHITE, ui::ALIGN_LEFT, true);
+            // (Without the titles under the cards there is no room between the rows.)
+            if let Some(c) = crate::child::now().filter(|_| ui::titles_under()) {
+                let end = SHELF_STYLE.margin_x + ui::text_width(f.measure, &crate::i18n::tr(title), 32, true);
+                crate::child::drawings(f.painter, c, k, r, end);
+            }
         }
     }
 }
@@ -351,7 +382,7 @@ impl BrowseScreen {
             grid: Grid::new(entry, spec(section == Section::Shorts)),
             cols: ui::card_cols(),
             stack: Stack::new(entry).clipped(Rect::new(0.0, 0.0, 1920.0, 1080.0)),
-            rows: Rows { key: FeedKey::Section(section), bar: None },
+            rows: Rows { key: FeedKey::Section(section), bar: None, kids: store.child().is_some() },
             section,
             shown: None,
             nav_t: 0.0,
@@ -382,6 +413,7 @@ impl BrowseScreen {
     fn refresh_bar(&mut self, cx: &Cx<'_, YtHost>) {
         let s = &cx.views.store.settings;
         // The clock, where it is on, stands in the last one's place.
+        self.rows.kids = cx.views.store.child().is_some();
         let max = if s.clock_on_pages { BAR_PAST_MAX - 1 } else { BAR_PAST_MAX };
         self.rows.bar = (!s.child_mode).then(|| yt_core::search_history::SearchHistory::load().list().iter().take(max).cloned().collect());
     }
@@ -398,12 +430,17 @@ impl BrowseScreen {
         }
         let p = f.painter;
         let at = f.cx.focus.current.filter(|k| k.entry == self.entry).map(|k| k.elem);
-        for n in 0..2 + past.len() {
+        for n in self.rows.bar_places() {
             let r = bar_rect(n, top);
             let on = at == Some(BAR_BASE + n as u32);
             let ink = if on { [0.09, 0.09, 0.11, 1.0] } else { ui::WHITE };
-            ui::fill(p, r, BAR_H / 2.0, if on { [0.94, 0.94, 0.96, 1.0] } else { [1.0, 1.0, 1.0, 0.12] });
+            let idle = crate::child::now().map_or([1.0, 1.0, 1.0, 0.12], |c| c.panel());
+            if bar_item(n) != BarItem::Children {
+                ui::fill(p, r, BAR_H / 2.0, if on { [0.94, 0.94, 0.96, 1.0] } else { idle });
+            }
             let (kind, label) = match bar_item(n) {
+                // Beside the title, which stays when the page scrolls (`draw`).
+                BarItem::Children => continue,
                 BarItem::Search => (ui::icon::Kind::Search, crate::i18n::tr("Search")),
                 BarItem::Mic => {
                     ui::icon::draw(p, ui::icon::Kind::Mic, Rect::new(r.x + (r.w - 40.0) / 2.0, r.y + 14.0, 40.0, 40.0), ink, false);
@@ -528,7 +565,7 @@ impl BrowseScreen {
                 })));
             }
             // Without accounts it is the children's switch (signing in stays in Settings).
-            NavItem::Account if cx.views.store.child_name().is_some() => fx.push(Fx::App(YtFx::SwitchChild)),
+            NavItem::Account if cx.views.store.child().is_some() => fx.push(Fx::App(YtFx::SwitchChild)),
             NavItem::Account => {
                 let store = &cx.views.store;
                 fx.push(Fx::Nav(NavOp::Push(match (store.signed_in, store.accounts.len()) {
@@ -848,6 +885,10 @@ impl Machine<YtHost> for BrowseScreen {
             }
             ScreenEvent::Activate(e) if (BAR_BASE..NAV_BASE).contains(e) => {
                 let to = match bar_item((*e - BAR_BASE) as usize) {
+                    BarItem::Children => {
+                        fx.push(Fx::App(YtFx::SwitchChild));
+                        return Handled::Yes;
+                    }
                     BarItem::Search => YtArg::Search,
                     // (Opened over this page; what was said comes back as a search.)
                     BarItem::Mic if crate::mic::ask() => return Handled::Yes,
@@ -983,7 +1024,7 @@ impl Focusable<YtHost> for BrowseScreen {
             return match dir {
                 Dir::Left => self.left_edge(key, &items, cx),
                 // An empty page still has the quick search.
-                Dir::Up if self.rows.bar_len() > 0 => Step::Move(FocusKey { entry: self.entry, elem: BAR_BASE }),
+                Dir::Up if self.rows.bar_len() > 0 => Step::Move(FocusKey { entry: self.entry, elem: BAR_BASE + 1 }),
                 _ => Step::Edge,
             };
         }
@@ -1060,7 +1101,7 @@ impl Focusable<YtHost> for BrowseScreen {
             return self.stack.view(&self.rows).seat(g, from, cx);
         }
         if g == G_BAR {
-            return FocusKey { entry: self.entry, elem: BAR_BASE };
+            return FocusKey { entry: self.entry, elem: self.rows.bar_seat(from) };
         }
         let src = self.src(cx);
         if g == G_GRID {
@@ -1122,7 +1163,7 @@ impl Screen<YtHost> for BrowseScreen {
             }
         }
         if !self.rows_mode(cx) {
-            for n in 0..self.rows.bar_len() {
+            for n in self.rows.bar_places() {
                 ui::stop(f, FocusKey { entry: self.entry, elem: BAR_BASE + n as u32 }, bar_rect(n, self.page_top(cx)), Rect::FULL);
             }
         }
@@ -1137,20 +1178,25 @@ impl Screen<YtHost> for BrowseScreen {
             Some((_, title)) => title.clone(),
             None => {
                 let name = self.section.name(&cx.views.store.settings);
-                match cx.views.store.child_name() {
-                    Some(c) => format!("{} \u{2013} {}", crate::i18n::tr(&name), crate::i18n::tr(c)),
-                    None => crate::i18n::tr(&name).to_string(),
-                }
+                crate::i18n::tr(&name).to_string()
             }
+        };
+        let title_x = match crate::child::now() {
+            Some(c) => {
+                let on = cx.focus.current.is_some_and(|k| k.entry == self.entry && self.rows.bar_index(k.elem) == Some(0));
+                crate::child::switch(p, c, KIDS, on);
+                KIDS_TITLE_X
+            }
+            None => LEFT,
         };
         match &self.rows.bar {
             Some(past) => {
                 // A long name (a pinned channel's) ends before the quick search.
-                ui::text_cut(p, f.measure, &title, LEFT, 30.0, BAR_X - LEFT - 24.0, 44, ui::WHITE, ui::ALIGN_LEFT, true);
+                ui::text_cut(p, f.measure, &title, title_x, 30.0, BAR_X - title_x - 24.0, 44, ui::WHITE, ui::ALIGN_LEFT, true);
                 self.draw_bar(f, past);
             }
             None => {
-                ui::text_raw(p, &title, LEFT, 30.0, 44, ui::WHITE, ui::ALIGN_LEFT, true);
+                ui::text_raw(p, &title, title_x, 30.0, 44, ui::WHITE, ui::ALIGN_LEFT, true);
             }
         }
         if cx.views.store.settings.clock_on_pages {
@@ -1180,6 +1226,8 @@ impl Screen<YtHost> for BrowseScreen {
         ui::fill(p, Rect::new(0.0, 0.0, NAV_W, 1080.0), 0.0, [bg.0 * 0.65, bg.1 * 0.65, bg.2 * 0.65, 1.0]);
         common::logo(p, 48.0, 52.0);
         let items = nav_items(cx);
+        // Whose Home the first row switches to.
+        let other = cx.views.store.child().map(|c| c.other());
         let rows: Vec<Row> = items
             .iter()
             .map(|i| {
@@ -1195,10 +1243,10 @@ impl Screen<YtHost> for BrowseScreen {
                         (Some(a), true) if !a.trim().is_empty() => Row::new(a.clone()).raw(),
                         (_, true) => Row::new("Account"),
                         _ if cx.views.store.guest => Row::new("Guest"),
-                        _ if cx.views.store.little => Row::new("To the older one's videos"),
-                        _ => Row::new("To the little one's videos"),
+                        _ => Row::new(other.map_or("Account", |c| c.name())),
                     }
                     .icon(K::User)
+                    .child(other)
                     // The account's picture in the icon's place.
                     .picture(cx.views.store.account_avatar.clone().filter(|_| cx.views.store.signed_in)),
                 }
@@ -1232,24 +1280,47 @@ mod tests {
     /// The quick search stands beside the title and above the first row, inside the screen.
     #[test]
     fn the_quick_search_fits_above_the_rows() {
-        let rows = Rows { key: FeedKey::Section(Section::Home), bar: Some(vec!["a".into(), "b".into(), "c".into()]) };
+        let rows = Rows { key: FeedKey::Section(Section::Home), bar: Some(vec!["a".into(), "b".into(), "c".into()]), kids: false };
         let n = StackPage::<YtHost>::plain_len(&rows, SPACER);
         assert_eq!(n, 2 + BAR_PAST_MAX);
-        assert_eq!((bar_item(0), bar_item(1), bar_item(2)), (BarItem::Search, BarItem::Mic, BarItem::Past(0)));
-        for i in 0..n {
+        assert_eq!((bar_item(1), bar_item(2), bar_item(3)), (BarItem::Search, BarItem::Mic, BarItem::Past(0)));
+        for i in 1..=n {
             let r = bar_rect(i, 0.0);
             assert!(r.x >= BAR_X && r.x + r.w <= 1920.0 - LEFT && r.y + r.h <= ROWS_TOP, "{i}");
-            assert!(i == 0 || r.x >= bar_rect(i - 1, 0.0).x + bar_rect(i - 1, 0.0).w + BAR_GAP - 0.1, "{i}");
+            assert!(i == 1 || r.x >= bar_rect(i - 1, 0.0).x + bar_rect(i - 1, 0.0).w + BAR_GAP - 0.1, "{i}");
         }
         let step = |at, dir| StackPage::<YtHost>::plain_step(&rows, SPACER, at, dir);
         assert_eq!((step(0, Dir::Right), step(4, Dir::Right), step(1, Dir::Left)), (Some(1), Some(4), Some(0)));
         assert_eq!((step(0, Dir::Left), step(0, Dir::Down)), (None, None), "the sidebar, the first row");
         // The same elements over a grid, which has no spacer section of its own.
-        assert_eq!((rows.bar_index(BAR_BASE), rows.bar_index(BAR_BASE + 4)), (Some(0), Some(4)));
-        assert_eq!((rows.bar_index(BAR_BASE + 5), rows.bar_index(NAV_BASE), rows.bar_index(7)), (None, None, None));
+        assert_eq!((rows.bar_index(BAR_BASE + 1), rows.bar_index(BAR_BASE + 5)), (Some(1), Some(5)));
+        assert_eq!(rows.bar_index(BAR_BASE), None, "no children's switch");
+        assert_eq!((rows.bar_index(BAR_BASE + 6), rows.bar_index(NAV_BASE), rows.bar_index(7)), (None, None, None));
         // Not over the shelves, nor where there is no search.
         assert_eq!(StackPage::<YtHost>::plain_len(&rows, 0), 0);
-        assert_eq!(StackPage::<YtHost>::plain_len(&Rows { key: FeedKey::Section(Section::Music), bar: None }, SPACER), 0);
+        assert_eq!(StackPage::<YtHost>::plain_len(&Rows { key: FeedKey::Section(Section::Music), bar: None, kids: true }, SPACER), 0);
+    }
+
+    /// The children's switch: left of the title, first in the quick search, and reached with Up
+    /// only from the card under it.
+    #[test]
+    fn the_childrens_switch_is_first_in_the_quick_search() {
+        let rows = Rows { key: FeedKey::Section(Section::Home), bar: Some(vec!["a".into()]), kids: true };
+        assert_eq!(StackPage::<YtHost>::plain_len(&rows, SPACER), 4);
+        assert_eq!(bar_item(0), BarItem::Children);
+        let r = bar_rect(0, 0.0);
+        assert!(r.x + r.w < KIDS_TITLE_X && KIDS_TITLE_X < BAR_X && r.y >= 0.0 && r.y + r.h <= ROWS_TOP);
+        let elem = |n| StackPage::<YtHost>::plain_elem(&rows, SPACER, n);
+        assert_eq!((elem(0), elem(3), elem(4)), (Some(BAR_BASE), Some(BAR_BASE + 3), None));
+        let step = |at, dir| StackPage::<YtHost>::plain_step(&rows, SPACER, at, dir);
+        assert_eq!((step(1, Dir::Left), step(0, Dir::Left), step(0, Dir::Right), step(3, Dir::Right)), (Some(0), None, Some(1), Some(3)));
+        let from = |x: f32| {
+            let r = Rect::new(x, 170.0, 321.0, 180.0);
+            Placed { rect: r, rest_rect: r, clip: Rect::FULL, index: None }
+        };
+        assert_eq!((rows.bar_seat(from(96.0)), rows.bar_seat(from(457.0))), (BAR_BASE, BAR_BASE + 1));
+        let alone = Rows { kids: false, ..rows };
+        assert_eq!(alone.bar_seat(from(96.0)), BAR_BASE + 1);
     }
 
     /// Opening the sidebar moves focus off the grid: the grid must keep its scroll then, so a list
