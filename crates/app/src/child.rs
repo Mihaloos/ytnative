@@ -17,12 +17,14 @@ pub enum Child {
 
 const PNG: &[u8] = include_bytes!("../../../assets/children.png");
 /// The picture's side; in it, per child (its column or row): the large face, the small face, the
-/// same one greyed, and five drawings in square cells.
+/// same one greyed, and five drawings in square cells; right of those the favourites' pictures
+/// (`crate::favourites`), in twos.
 const SIDE: f32 = 1024.0;
 const LARGE: f32 = 480.0;
 const SMALL: f32 = 96.0;
 const CELL: f32 = 150.0;
 const DRAWINGS: usize = 5;
+const FAVOURITE: f32 = 128.0;
 
 /// The large picture's stay after a switch, with its way in and out.
 const SHOWN_MS: u32 = 1500;
@@ -114,6 +116,15 @@ pub fn face(p: Painter, c: Child, r: Rect, own: bool) {
     draw(p, uv(x, 500.0, SMALL), r, if own { 1.0 } else { 0.7 });
 }
 
+/// The favourites' round picture number `n` filling `r`.
+pub fn favourite(p: Painter, n: usize, r: Rect) {
+    draw(p, favourite_uv(n), r, 1.0);
+}
+
+fn favourite_uv(n: usize) -> [f32; 4] {
+    uv(764.0 + (n % 2) as f32 * 130.0, 616.0 + (n / 2) as f32 * 130.0, FAVOURITE)
+}
+
 /// Both children's pictures in `r` (the switch beside the page title): the one whose Home this is
 /// large, in its ring. `focused`: OK switches.
 pub fn switch(p: Painter, now: Child, r: Rect, focused: bool) {
@@ -202,7 +213,9 @@ mod tests {
         assert_eq!((w as f32, h as f32), (SIDE, SIDE));
         let last = Child::Little.at();
         assert!(500.0 * last + LARGE <= SIDE && 330.0 + SMALL <= SIDE);
-        assert!(620.0 + (last + 1.0) * CELL <= SIDE && DRAWINGS as f32 * CELL <= SIDE);
+        assert!(620.0 + (last + 1.0) * CELL <= SIDE && DRAWINGS as f32 * CELL <= 764.0);
+        let [x, y, w, h] = favourite_uv(5);
+        assert!(x + w <= 1.0 && y + h <= 1.0);
     }
 
     /// A window is an offset and a size, not two corners: every part away from the picture's

@@ -2,6 +2,7 @@
 //! results. Title from the response; pages in more as you scroll; BACK returns.
 
 use super::common;
+use crate::favourites::{self, Favourite};
 use crate::host::{YtArg, YtFx, YtHost};
 use crate::store::FeedKey;
 use crate::ui::{self, CardsSrc};
@@ -15,9 +16,10 @@ use std::borrow::Cow;
 
 const STYLE: RowStyle = RowStyle { w: 380.0, h: 214.0, gap: 44.0, ..RowStyle::HOME };
 /// Where the grid starts: lower on a channel page and a playlist's page, whose buttons (Subscribe;
-/// Play all and Shuffle) have a line of their own under the title.
+/// Play all and Shuffle) have a line of their own under the title; so does a search on a child's
+/// Home (its favourites).
 fn grid_top(key: &FeedKey) -> f32 {
-    if is_channel(key) || playlist_of(key).is_some() { 234.0 } else { 170.0 }
+    if is_channel(key) || playlist_of(key).is_some() || child_search(key).is_some() { 234.0 } else { 170.0 }
 }
 
 /// A playlist's page: the YouTube playlist's id ("VL" taken off), or None for a playlist on this
@@ -28,6 +30,11 @@ fn playlist_of(key: &FeedKey) -> Option<Option<&str>> {
         FeedKey::Local(_) => Some(None),
         _ => None,
     }
+}
+
+/// The child a search was made for: it can be one of the child's favourites.
+fn child_search(key: &FeedKey) -> Option<crate::child::Child> {
+    crate::child::now().filter(|_| matches!(key, FeedKey::Search { .. }))
 }
 
 fn is_channel(key: &FeedKey) -> bool {
@@ -50,6 +57,11 @@ const SHUFFLE_RECT: Rect = Rect::new(436.0, 134.0, 300.0, 50.0);
 /// videos in newest / most popular / oldest order.
 const HOME_BTN: u32 = 0x7900_0003;
 const HOME_RECT: Rect = Rect::new(436.0, 134.0, 170.0, 50.0);
+/// A search kept as a child's favourite (or not any more), and its next picture.
+const FAV_BTN: u32 = 0x7900_0004;
+const FAV_RECT: Rect = Rect::new(112.0, 134.0, 400.0, 50.0);
+const PICTURE_BTN: u32 = 0x7900_0005;
+const PICTURE_RECT: Rect = Rect::new(536.0, 134.0, 300.0, 50.0);
 const SORT_BASE: u32 = 0x7900_0010;
 const SORT_RECTS: [Rect; 3] = [
     Rect::new(622.0, 134.0, 230.0, 50.0),
@@ -57,9 +69,10 @@ const SORT_RECTS: [Rect; 3] = [
     Rect::new(1094.0, 134.0, 230.0, 50.0),
 ];
 
-/// The buttons of the page's own line (Subscribe; Play all and Shuffle; a channel's view chips).
+/// The buttons of the page's own line (Subscribe; Play all and Shuffle; a channel's view chips; a
+/// favourite's).
 fn is_button(elem: u32) -> bool {
-    elem == SUB_BTN || elem == PLAY_BTN || elem == SHUFFLE_BTN || elem == HOME_BTN || (SORT_BASE..SORT_BASE + 3).contains(&elem)
+    matches!(elem, SUB_BTN | PLAY_BTN | SHUFFLE_BTN | HOME_BTN | FAV_BTN | PICTURE_BTN) || (SORT_BASE..SORT_BASE + 3).contains(&elem)
 }
 
 /// A channel sort's name in the interface language.
@@ -90,12 +103,15 @@ pub struct FeedScreen {
     /// Opened from the sidebar (a pinned item or a channel group): Left from the leftmost card or
     /// button goes back to it.
     sidebar: bool,
+    /// The child's favourites (a search on a child's Home).
+    favourites: Vec<Favourite>,
 }
 
 impl FeedScreen {
     pub fn new(entry: EntryId, key: FeedKey) -> Self {
         let top = grid_top(&key);
-        FeedScreen { entry, state: State(format!("{key:?}")), key, grid: Grid::new(entry, spec(top)), sidebar: false }
+        let favourites = child_search(&key).map(favourites::load).unwrap_or_default();
+        FeedScreen { entry, state: State(format!("{key:?}")), key, grid: Grid::new(entry, spec(top)), sidebar: false, favourites }
     }
     pub fn from_sidebar(mut self) -> Self {
         self.sidebar = true;
@@ -153,7 +169,32 @@ impl FeedScreen {
         if playlist_of(&self.key).is_some() && self.src(cx).cards.iter().any(|c| c.video_id().is_some()) {
             return vec![(PLAY_BTN, PLAY_RECT), (SHUFFLE_BTN, SHUFFLE_RECT)];
         }
+        if child_search(&self.key).is_some() && self.src(cx).cards.iter().any(|c| c.video_id().is_some()) {
+            let mut v = vec![(FAV_BTN, FAV_RECT)];
+            v.extend(self.favourite().map(|_| (PICTURE_BTN, PICTURE_RECT)));
+            return v;
+        }
         Vec::new()
+    }
+
+    /// The favourite this search is.
+    fn favourite(&self) -> Option<usize> {
+        let FeedKey::Search { query, .. } = &self.key else { return None };
+        favourites::position(&self.favourites, query)
+    }
+
+    /// OK on a favourite's button.
+    fn change_favourite(&mut self, button: u32, cx: &Cx<'_, YtHost>) {
+        let (Some(child), FeedKey::Search { query, .. }) = (child_search(&self.key), &self.key) else { return };
+        let video = self.src(cx).cards.iter().find_map(|c| c.video_id()).unwrap_or_default().to_string();
+        match self.favourite() {
+            Some(i) if button == PICTURE_BTN => self.favourites[i].next_picture(&video),
+            Some(i) => {
+                self.favourites.remove(i);
+            }
+            None => self.favourites.push(Favourite::new(query, &video)),
+        }
+        favourites::save(child, &self.favourites);
     }
 
     /// The channel view on screen: its home page (None) or its videos in a sort.
@@ -335,6 +376,11 @@ impl Machine<YtHost> for FeedScreen {
                 self.set_sort(yt_core::channel_videos::Sort::ALL[(e - SORT_BASE) as usize], fx);
                 return Handled::Yes;
             }
+            ScreenEvent::Activate(e @ (FAV_BTN | PICTURE_BTN)) => {
+                self.change_favourite(*e, cx);
+                fx.invalidate(plx_machine::present::Provenance::Input);
+                return Handled::Yes;
+            }
             // A Shuffle still waiting for its first video opens nothing once the page is left.
             ScreenEvent::Cover | ScreenEvent::Unmount if playlist_of(&self.key).is_some() => {
                 fx.push(Fx::App(YtFx::ShuffleCancel));
@@ -355,14 +401,14 @@ impl Machine<YtHost> for FeedScreen {
                 return Handled::Yes;
             }
         }
-        // Up from the top row of search results opens the filters panel.
+        // Up from the top row of search results, or from the buttons over it, opens the filters panel.
         if let (FeedKey::Search { query, .. }, ScreenEvent::Input(plx_machine::machine::InputEvent {
             kind: plx_machine::machine::InputKind::Key { key: plx_machine::machine::Key::Up, edge: plx_machine::machine::Edge::Down, .. },
             ..
         })) = (&self.key, ev)
         {
             let src = self.src(cx);
-            let at_top = cx.focus.current.and_then(|k| src.cards.iter().position(|c| c.elem == k.elem)).map_or(true, |i| i < ui::card_cols());
+            let at_top = cx.focus.current.and_then(|k| src.cards.iter().position(|c| c.elem == k.elem)).map_or(true, |i| i < ui::card_cols() && self.buttons(cx).is_empty());
             if at_top {
                 fx.push(Fx::Nav(NavOp::Present(YtArg::SearchFilters(query.clone()))));
                 return Handled::Yes;
@@ -482,28 +528,44 @@ impl Screen<YtHost> for FeedScreen {
         }
         let hint = self.filters_hint(cx);
         let hint_w = hint.as_ref().map_or(0.0, |h| f.measure.width_str(h, 26, false) + 40.0);
-        let room = (right - hint_w - 112.0).max(240.0);
-        ui::text_cut(p, f.measure, &self.title(cx), 112.0, 64.0, room, 46, ui::WHITE, ui::ALIGN_LEFT, true);
+        // A favourite goes by its picture and name.
+        let (title, x) = match self.favourite().map(|i| &self.favourites[i]) {
+            Some(v) => {
+                v.draw(p, Rect::new(112.0, 40.0, 84.0, 84.0));
+                (v.name.clone(), 216.0)
+            }
+            None => (self.title(cx), 112.0),
+        };
+        let room = (right - hint_w - x).max(240.0);
+        ui::text_cut(p, f.measure, &title, x, 64.0, room, 46, ui::WHITE, ui::ALIGN_LEFT, true);
         if let Some(h) = &hint {
             ui::text_raw(p, h, right, 74.0, 26, ui::FAINT, ui::ALIGN_RIGHT, false);
         }
         for (e, r) in self.buttons(cx) {
             ui::stop(f, FocusKey { entry: self.entry, elem: e }, r, Rect::new(0.0, 0.0, 1920.0, 1080.0));
         }
-        // A playlist's Play all and Shuffle, drawn as the channel's Subscribe is, with an icon.
-        for (e, r) in self.buttons(cx).into_iter().filter(|b| b.0 == PLAY_BTN || b.0 == SHUFFLE_BTN) {
+        // A playlist's Play all and Shuffle and a favourite's buttons, drawn as the channel's
+        // Subscribe is, with an icon.
+        for (e, r) in self.buttons(cx).into_iter().filter(|b| matches!(b.0, PLAY_BTN | SHUFFLE_BTN | FAV_BTN | PICTURE_BTN)) {
             let focused = cx.focus.current.is_some_and(|k| k.elem == e);
-            ui::fill(p, r, 25.0, if focused { ui::WHITE } else { [1.0, 1.0, 1.0, 0.16] });
+            let idle = crate::child::now().map_or([1.0, 1.0, 1.0, 0.16], |c| c.panel());
+            ui::fill(p, r, 25.0, if focused { ui::WHITE } else { idle });
             let ink = if focused { [0.0, 0.0, 0.0, 1.0] } else { ui::WHITE };
             // The "Play next" page's second button empties the queue (no icon).
             if e == SHUFFLE_BTN && self.key.is_queue() {
                 ui::text(p, "Clear", r.x + r.w / 2.0, r.y + 10.0, 26, ink, ui::ALIGN_CENTER, true);
                 continue;
             }
-            let (icon, label) = if e == PLAY_BTN { (ui::icon::Kind::Play, "Play all") } else { (ui::icon::Kind::Shuffle, "Shuffle") };
+            let (icon, label, filled) = match e {
+                PLAY_BTN => (ui::icon::Kind::Play, "Play all", true),
+                FAV_BTN if self.favourite().is_some() => (ui::icon::Kind::Star, "In favourites", true),
+                FAV_BTN => (ui::icon::Kind::Star, "Add to favourites", false),
+                PICTURE_BTN => (ui::icon::Kind::Repeat, "Another picture", false),
+                _ => (ui::icon::Kind::Shuffle, "Shuffle", false),
+            };
             let tw = f.measure.width_str(crate::i18n::tr(label), 26, true);
             let x = r.x + (r.w - tw - 38.0) / 2.0;
-            ui::icon::draw(p, icon, Rect::new(x, r.y + 12.0, 26.0, 26.0), ink, icon == ui::icon::Kind::Play);
+            ui::icon::draw(p, icon, Rect::new(x, r.y + 12.0, 26.0, 26.0), ink, filled);
             ui::text(p, label, x + 38.0, r.y + 10.0, 26, ink, ui::ALIGN_LEFT, true);
         }
         if let Some(ch) = self.channel().filter(|_| !cx.views.store.kids) {
